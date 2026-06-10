@@ -54,22 +54,6 @@ set_target_properties(zlib PROPERTIES
 	INTERFACE_INCLUDE_DIRECTORIES ${ZLIB_INCLUDE_DIR}
 )
 
-option(WITH_FASTMEM "Enable fastmem support" OFF)
-if (WITH_FASTMEM)
-	find_library(FASTMEM_LIBRARIES fastmem REQUIRED)
-	add_library(fastmem STATIC IMPORTED)
-	set_target_properties(fastmem PROPERTIES
-		IMPORTED_LOCATION ${FASTMEM_LIBRARIES}
-	)
-	target_compile_definitions(fastmem INTERFACE
-		memset=memset_fast
-		memcpy=memcpy_fast
-		memmove=memmove_fast
-	)
-
-	link_libraries(fastmem)
-endif(WITH_FASTMEM)
-
 set(LIGHTNING_DIR deps/lightning CACHE STRING "GNU Lightning directory")
 file(REAL_PATH ${LIGHTNING_DIR} LIGHTNING_REAL_DIR EXPAND_TILDE)
 
@@ -312,6 +296,20 @@ if (WITH_IDE OR WITH_SDCARD)
 	)
 	target_link_libraries(bloom PUBLIC kosfat)
 endif(WITH_IDE OR WITH_SDCARD)
+
+option(WITH_FASTMEM "Enable fastmem support" OFF)
+if (WITH_FASTMEM)
+	find_library(SH4ZAM_LIBRARIES sh4zam REQUIRED)
+	add_library(sh4zam STATIC IMPORTED)
+	find_path(SH4ZAM_INCLUDE_DIR sh4zam/shz_sh4zam.h REQUIRED)
+	set_target_properties(sh4zam PROPERTIES
+		IMPORTED_LOCATION ${SH4ZAM_LIBRARIES}
+		INCLUDE_DIRECTORIES ${SH4ZAM_INCLUDE_DIR}
+	)
+
+	target_sources(bloom PRIVATE src/fastmem.c)
+	target_link_libraries(bloom PRIVATE sh4zam)
+endif(WITH_FASTMEM)
 
 option(WITH_CHD "Enable CHD support" ON)
 if (WITH_CHD)
