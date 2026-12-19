@@ -46,9 +46,7 @@ set_target_properties(tsunami PROPERTIES
 target_link_libraries(tsunami INTERFACE parallax)
 
 find_library(ZLIB_LIBRARIES z REQUIRED)
-find_path(ZLIB_INCLUDE_DIR zlib.h REQUIRED
-	HINTS ${KOS_PORTS}/include/zlib
-)
+find_path(ZLIB_INCLUDE_DIR zlib.h REQUIRED)
 add_library(zlib STATIC IMPORTED)
 set_target_properties(zlib PROPERTIES
 	IMPORTED_LOCATION ${ZLIB_LIBRARIES}
