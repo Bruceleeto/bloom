@@ -19,8 +19,8 @@
 #include <libpcsxcore/sio.h>
 #include <psemu_plugin_defs.h>
 
-#include <arch/gdb.h>
 #include <dc/cdrom.h>
+#include <dc/gdb.h>
 #include <dc/video.h>
 
 #include <sys/stat.h>
