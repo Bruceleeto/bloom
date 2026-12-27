@@ -3017,6 +3017,26 @@ static inline void pvr_check_screen_size(void)
 		pvr_update_clip_test();
 }
 
+/* A textured polygon's texture page, colour depth and blending mode stay set for the
+ * rectangles, lines and untextured polygons after it, as if GP0 e1 had set them.
+ * uv1: the packet word that holds them, or NULL. */
+static inline const uint32_t *poly_page_word(const uint32_t *buf, uint32_t cmd)
+{
+	return &buf[4 + ((cmd >> 4) & 1)];
+}
+
+static void pvr_set_poly_page(const uint32_t *uv1)
+{
+	if (!uv1)
+		return;
+
+	pvr.gp1 = (pvr.gp1 & ~0x1ff) | ((*uv1 >> 16) & 0x1ff);
+	pvr.settings.bpp = (enum texture_bpp)((pvr.gp1 >> 7) & 0x3);
+	pvr.blending_mode = (enum blending_mode)((pvr.gp1 >> 5) & 0x3);
+	pvr.page_x = pvr.gp1 & 0xf;
+	pvr.page_y = pvr.gp1 >> 4;
+}
+
 /* FAST POLY PATH. The common polygon (opaque, no mask bits, fully inside the draw
  * area, untextured or 4bpp) goes straight from the GP0 packet to store-queue vertices:
  * no struct poly, no process_poly/poly_enqueue/poly_draw_now/draw_prim layers, the SQ
@@ -4358,6 +4378,7 @@ static void process_gpu_commands(void)
 	unsigned int cmd_offt, len_polyline = 0;
 	const union PacketBuffer *pbuffer;
 	uint32_t cmd, len;
+	const uint32_t *page_word = NULL;
 	bool fast;
 
 #if WITH_SH4_SNAPSHOT
@@ -4391,12 +4412,19 @@ static void process_gpu_commands(void)
 		dcache_pref_line(&cmdbuf[cmd_offt + 1 + len]);
 
 		fast = FAST_POLY && (cmd & 0xe2) == 0x20;
-		if (fast && fast_poly(pbuffer->U4, cmd))
-			continue;
+		if (!fast || !fast_poly(pbuffer->U4, cmd)) {
+			if (!fast) {
+				pvr_set_poly_page(page_word);
+				page_word = NULL;
+			}
+			process_gpu_command(pbuffer, cmd, len_polyline, fast);
+		}
 
-		process_gpu_command(pbuffer, cmd, len_polyline, fast);
+		if ((cmd & 0xe4) == 0x24)
+			page_word = poly_page_word(pbuffer->U4, cmd);
 	}
 
+	pvr_set_poly_page(page_word);
 	pvr.cmdbuf_offt = 0;
 }
 
@@ -4496,12 +4524,17 @@ int do_cmd_list(uint32_t *list, int list_len,
 				if (!fast || !fast_poly(list, cmd))
 					process_gpu_command((const union PacketBuffer *)list,
 							    cmd, 0, fast);
+				if (cmd & 0x04)
+					pvr_set_poly_page(poly_page_word(list, cmd));
 			} else {
 				if (unlikely(pvr.cmdbuf_offt + len >= __array_size(cmdbuf)))
 					renderer_flush_queues();
 				cmdbuf_append(&cmdbuf[pvr.cmdbuf_offt], list, len + 1);
 				pvr.cmdbuf_offt += len + 1;
 			}
+			if (cmd & 0x04)
+				pvr.new_gp1 = (pvr.new_gp1 & ~0x1ff)
+					| ((*poly_page_word(list, cmd) >> 16) & 0x1ff);
 			gput_sum(cpu_cycles_sum, cpu_cycles, poly_gput[(cmd >> 2) & 5]);
 			continue;
 		}
@@ -4873,6 +4906,7 @@ uint32_t renderer_fast_chain(uint32_t *rambase, uint32_t addr,
 	uint32_t loop_addr = addr;
 	unsigned int count = 0, loop_count = 32;
 	int sum = *cycles_sum + *cycles_last, last = *cycles_last;
+	const uint32_t *page_word = NULL, *last_page_word = NULL;
 
 	if (!DIRECT_GP0 || FLOOR_TEST || !FAST_POLY || !draw_direct)
 		return addr;
@@ -4890,12 +4924,17 @@ uint32_t renderer_fast_chain(uint32_t *rambase, uint32_t addr,
 
 			if (likely((cmd & 0xe0) == 0x20)) {
 				last = poly_gput[(cmd >> 2) & 5];
-				if (unlikely(cmd & 0x02))
+				if (unlikely(cmd & 0x02)) {
+					pvr_set_poly_page(page_word);
+					page_word = NULL;
 					process_gpu_command((const union PacketBuffer *)&node[1],
 							    cmd, 0, false);
-				else if (!fast_poly(&node[1], cmd))
+				} else if (!fast_poly(&node[1], cmd)) {
 					process_gpu_command((const union PacketBuffer *)&node[1],
 							    cmd, 0, true);
+				}
+				if (cmd & 0x04)
+					page_word = last_page_word = poly_page_word(&node[1], cmd);
 			} else if ((cmd & 0xf8) == 0x60 || (cmd & 0xf8) == 0x70
 				   || (cmd & 0xf8) == 0x78) {
 				if (cmd >= 0x78)
@@ -4906,6 +4945,8 @@ uint32_t renderer_fast_chain(uint32_t *rambase, uint32_t addr,
 					last = gput_sprite(node[4] & 0xffff, node[4] >> 16);
 				else
 					last = gput_sprite(node[3] & 0xffff, node[3] >> 16);
+				pvr_set_poly_page(page_word);
+				page_word = NULL;
 				process_gpu_command((const union PacketBuffer *)&node[1],
 						    cmd, 0, false);
 			} else {
@@ -4925,6 +4966,13 @@ uint32_t renderer_fast_chain(uint32_t *rambase, uint32_t addr,
 			loop_count *= 2;
 		}
 	} while (!(addr & 0x800000));
+
+	if (last_page_word) {
+		pvr_set_poly_page(page_word);
+		pvr.new_gp1 = (pvr.new_gp1 & ~0x1ff) | ((*last_page_word >> 16) & 0x1ff);
+		/* do_cmd_buffer() skips a GP0 e1 that changes nothing */
+		gpu.ex_regs[1] = (gpu.ex_regs[1] & ~0x1ff) | (pvr.new_gp1 & 0x1ff);
+	}
 
 	*cycles_sum = sum - last;
 	*cycles_last = last;
