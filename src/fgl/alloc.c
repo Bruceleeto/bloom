@@ -5,8 +5,10 @@
  * evicts a source it is about to read: taking a register makes it most
  * recently used, and the victim is always the least.
  *
- * Nothing here looks ahead.  A value is written back when its register is
- * wanted by something else, or when the block ends, and never speculatively.
+ * One backward pass before it says, for every node and guest register, which
+ * node reads the value next, if any does (`next_read`).  That picks the victim
+ * -- the value needed last -- and drops the writeback of a value that is
+ * overwritten before anything reads it.
  */
 
 #include <string.h>
@@ -145,12 +147,131 @@ typedef struct {
         uint8_t   wrote[ALLOC_N];       /* ...and whether it was a write     */
         int8_t    where[GUEST_HI + 1];  /* pool index per guest register     */
         uint8_t   defined[GUEST_HI + 1];/* written somewhere in this block   */
-        uint8_t   lastuse[GUEST_HI + 1];/* last node mentioning it, 0xff none */
+        uint8_t   lastwrite[GUEST_HI + 1];/* last node writing it, 0xff none */
+        int       n;                    /* nodes in this range               */
         uint16_t  claim[ALLOC_N];       /* node that took it, 0xffff none    */
         uint8_t   rank[RANK_BYTES];
         int       node;                 /* the node being allocated for      */
         ir_alloc *a;
 } allocator;
+
+/* WHO READS A VALUE NEXT.
+ *
+ * `next_read[i][g]`: the first node at or after `i` that reads guest register
+ * `g` as it stands before node `i`; `n` when nothing in the range does but
+ * something after it may; READ_NEVER when it is overwritten first on every
+ * path, so its value is dead.
+ *
+ * `node_masks` has to agree with the switch in `ir_allocate_region` on what
+ * each node reads and writes.  A node C performs reads everything: C sees the
+ * whole state block. */
+#define READ_NEVER 0xff
+#define ALL_GUEST  ((1ull << (GUEST_HI + 1)) - 1)
+
+static uint8_t next_read[IR_MAX_NODES + 1][GUEST_HI + 1];
+
+static void node_masks(const ir_node *p, uint64_t *rd, uint64_t *wr)
+{
+        uint64_t r = 0, w = 0;
+
+        switch (p->op) {
+        case IR_MOVE:
+        case IR_ALU_IMM:
+                r = 1ull << p->rs;
+                w = 1ull << p->rd;
+                break;
+        case IR_LOAD:
+                r = 1ull << p->rs;
+                /* fallthrough */
+        case IR_MFC0:
+        case IR_MFC2:
+                w = p->defer ? 0 : 1ull << p->rd;
+                break;
+        case IR_SET:
+        case IR_TEMP_GET:
+                w = 1ull << p->rd;
+                break;
+        case IR_ALU:
+        case IR_SHIFT_REG:
+                r = 1ull << p->rs | 1ull << p->rt;
+                w = 1ull << p->rd;
+                break;
+        case IR_SHIFT_IMM:
+                r = 1ull << p->rt;
+                w = 1ull << p->rd;
+                break;
+        case IR_MULDIV:
+                r = 1ull << p->rs | 1ull << p->rt;
+                w = (p->hint & FGL_H_NO_LO ? 0 : 1ull << GUEST_LO) |
+                    (p->hint & FGL_H_NO_HI ? 0 : 1ull << GUEST_HI);
+                break;
+        case IR_STORE:
+        case IR_STORE_UN:
+                r = 1ull << p->rs | 1ull << p->rt;
+                break;
+        case IR_LOAD_UN:
+                r = 1ull << p->rs | 1ull << p->rd;
+                w = p->defer ? 0 : 1ull << p->rd;
+                break;
+        case IR_COND:
+                r = 1ull << p->rs;
+                if (p->sub == CC_EQ || p->sub == CC_NE)
+                        r |= 1ull << p->rt;
+                break;
+        case IR_CAPTURE:
+        case IR_MTC0:
+        case IR_MTC2:
+        case IR_LWC2:
+        case IR_SWC2:
+                r = 1ull << p->rs;
+                break;
+        case IR_JUMP:
+        case IR_GTE:
+                break;
+        default:                /* C, or a way out */
+                r = ALL_GUEST;
+                break;
+        }
+
+        *rd = r & ALL_GUEST;
+        *wr = w & ALL_GUEST;
+}
+
+uint64_t ir_live_in(const ir_node *ir, int n, uint64_t live)
+{
+        uint64_t r, w;
+
+        while (n--) {
+                node_masks(&ir[n], &r, &w);
+                live = (live & ~w) | r;
+        }
+        return live;
+}
+
+static void next_read_build(allocator *s, const ir_node *ir, int n,
+                            uint64_t live_out)
+{
+        uint64_t r, w;
+        int i, g;
+
+        memset(s->lastwrite, 0xff, sizeof s->lastwrite);
+        for (g = 0; g <= GUEST_HI; g++)
+                next_read[n][g] = (live_out >> g) & 1 ? (uint8_t)n : READ_NEVER;
+        for (i = n - 1; i >= 0; i--) {
+                node_masks(&ir[i], &r, &w);
+                memcpy(next_read[i], next_read[i + 1], sizeof next_read[i]);
+                for (g = 0; r | w; g++, r >>= 1, w >>= 1) {
+                        if (w & 1) {
+                                next_read[i][g] = READ_NEVER;
+                                if (s->lastwrite[g] == 0xff)
+                                        s->lastwrite[g] = (uint8_t)i;
+                        }
+                        if (r & 1)
+                                next_read[i][g] = (uint8_t)i;
+                }
+        }
+        s->n = n;
+}
 
 static int rank_of(const allocator *s, int h)
 {
@@ -181,22 +302,28 @@ static void touch(allocator *s, int h)
  * Region pins keep memory current at every flush, so their store is owed
  * either way and only the reload is new.
  *
- * The last term is the reload this block will need if the value is read
- * again.  `lastuse` over-approximates -- a later mention that is a pure write
- * needs no reload -- which can only make a victim look dearer than it is. */
+ * The last term is the reload this range needs if the value is read again in
+ * it, and a second store if it is also written again. */
 static int evict_cost(const allocator *s, int h)
 {
         int g = s->owner[h];
-        int cost = 0;
+        int cost = 0, next;
 
         if (g < 0)
                 return 0;               /* empty */
 
-        if (ir_pin_cur[h] == (int8_t)g)
-                cost += ir_pin_region[h] ? 1 : (s->dirty[h] ? 2 : 1);
+        next = next_read[s->node][g];
 
-        if (s->lastuse[g] != 0xff && s->lastuse[g] > (uint8_t)s->node)
+        if (ir_pin_cur[h] == (int8_t)g)
+                cost += ir_pin_region[h] ? 1 :
+                        (s->dirty[h] && next != READ_NEVER ? 2 : 1);
+
+        if (next < s->n) {
                 cost += 1;
+                if (s->dirty[h] && s->lastwrite[g] != 0xff &&
+                    s->lastwrite[g] >= s->node)
+                        cost += 1;
+        }
 
         return cost;
 }
@@ -211,8 +338,8 @@ static int claimed_here(const allocator *s, int h)
         return s->claim[h] == (uint16_t)s->node;
 }
 
-/* Cheapest to evict, oldest of the cheapest.  With every cost equal this is
- * exactly the old LRU pick, which is what FGL_ALLOC_LRU=1 restores. */
+/* The order victims are picked in, lowest first: cheapest to evict; of those,
+ * the one read latest; of those, the oldest.  FGL_ALLOC_LRU=1 is age alone. */
 static int alloc_lru_only = -1;
 
 static int lru_mode(void)
@@ -224,26 +351,32 @@ static int lru_mode(void)
         return alloc_lru_only;
 }
 
+static int victim_key(const allocator *s, int h)
+{
+        int g = s->owner[h];
+        int next = g < 0 ? READ_NEVER : next_read[s->node][g];
+
+        if (lru_mode())
+                return rank_of(s, h);
+        return evict_cost(s, h) << 12 | (READ_NEVER - next) << 4 | rank_of(s, h);
+}
+
 static int victim(const allocator *s)
 {
-        int h, best = -1, best_cost = 0, best_rank = 0;
+        int h, best = -1, best_key = 0;
 
         for (h = 0; h < ALLOC_N; h++) {
-                int cost, rank;
+                int key;
 
                 if (h == ALLOC_SKIP)
                         continue;       /* the high guest-file base */
                 if (claimed_here(s, h))
                         continue;
 
-                rank = rank_of(s, h);
-                cost = lru_mode() ? 0 : evict_cost(s, h);
-
-                if (best < 0 || cost < best_cost ||
-                    (cost == best_cost && rank < best_rank)) {
-                        best      = h;
-                        best_cost = cost;
-                        best_rank = rank;
+                key = victim_key(s, h);
+                if (best < 0 || key < best_key) {
+                        best     = h;
+                        best_key = key;
                 }
         }
 
@@ -303,16 +436,34 @@ static void charge_writeback(allocator *s, int h)
         fixup_at(s, at, s->owner[h], h, 1);
 }
 
-static void evict(allocator *s, int h)
+/* `at`: the node before which the value has to be right -- the one being
+ * allocated, or the one after it when that node is the value's last reader. */
+static void evict_at(allocator *s, int h, int at)
 {
         if (s->owner[h] < 0)
                 return;
 
-        if (s->dirty[h])
+        if (s->dirty[h] && next_read[at][s->owner[h]] != READ_NEVER)
                 charge_writeback(s, h);
         s->where[s->owner[h]] = -1;
         s->owner[h] = -1;
         s->dirty[h] = 0;
+}
+
+/* The slot a fixed pin belongs in, or -1. */
+static int home_of(int g)
+{
+        int h;
+
+        for (h = 0; h < ALLOC_N; h++)
+                if (ir_pin_cur[h] == (int8_t)g && !ir_pin_region[h])
+                        return h;
+        return -1;
+}
+
+static void evict(allocator *s, int h)
+{
+        evict_at(s, h, s->node);
 }
 
 /* A guest register into the pool.  `want_value` is whether its current value
@@ -331,7 +482,11 @@ static int take(allocator *s, unsigned g, int want_value)
                 return h;
         }
 
-        h = victim(s);
+        /* A pinned register out of its home goes back there if it can: the
+         * flush would only have to store it and load it again. */
+        h = home_of((int)g);
+        if (h < 0 || claimed_here(s, h) || evict_cost(s, h) > 1)
+                h = victim(s);
         evict(s, h);
 
         if (want_value) {
@@ -422,7 +577,7 @@ static int8_t host_dst(allocator *s, unsigned g)
  * taken out of both.  It exists only because `host_dst` claims a FRESH
  * register for rd while rs sits in one that nothing will read again.
  *
- * When this node is the last mention of rs, rd can simply take rs's register.
+ * When this node is the last in the range to read rs, rd can simply take rs's register.
  * The value rd must start from IS rs's value, which is already there, so
  * `alu_rr` sees rd == rs and emits no move at all.
  *
@@ -431,38 +586,45 @@ static int8_t host_dst(allocator *s, unsigned g)
  * earlier rather than adding one.  Pinned slots are excluded because the flush
  * RELOADS a pin whose host register went elsewhere, which would trade the move
  * for a load and win nothing. */
-static int8_t host_dst_co(allocator *s, unsigned rd, unsigned rs, int8_t hsrc)
+static int can_take_over(const allocator *s, unsigned rd, unsigned rs, int8_t hsrc)
 {
-        int slot, old;
-
         static int off = -1;
+        int slot = (int)hsrc - ALLOC_FIRST;
 
         if (off < 0)
                 off = getenv("FGL_NO_COALESCE") != NULL;
-        if (FGL_DUMB_REGS || rd == 0)
-                return -1;
-        if (off)
-                return host_dst(s, rd);
-        if (rs == 0 || rd == rs || hsrc < 0)
-                return host_dst(s, rd);
-
-        slot = (int)hsrc - ALLOC_FIRST;
-        if (slot < 0 || slot >= ALLOC_N)
-                return host_dst(s, rd);
+        if (off || rs == 0 || rd == rs || slot < 0 || slot >= ALLOC_N)
+                return 0;
         /* Not "is this a pinned slot" but "is rs sitting in its OWN pin".
          * A pin slot already holding someone else is off-assignment, so the
          * flush stores it and reloads the pin whatever happens here -- taking
          * it for rd adds nothing.  Only rs-at-home is worth declining: there
          * the flush would skip the store (loop 1) and skip the reload, and
-         * stealing the slot creates both. */
-        if (ir_pin_cur[slot] == (int8_t)rs)
+         * stealing the slot creates both.  The same goes for an rd that has a
+         * home and would be put somewhere else. */
+        if (ir_pin_cur[slot] == (int8_t)rs ||
+            (home_of((int)rd) >= 0 && home_of((int)rd) != slot))
+                return 0;
+        return s->owner[slot] == (int8_t)rs &&
+               next_read[s->node + 1][rs] >= s->n;
+}
+
+/* `rt`/`ht` is a second source rd may take over instead, 0/-1 for none. */
+static int8_t host_dst_co2(allocator *s, unsigned rd, unsigned rs, int8_t hsrc,
+                           unsigned rt, int8_t ht)
+{
+        int slot, old;
+
+        if (FGL_DUMB_REGS || rd == 0)
+                return -1;
+        if (rd == rs || rd == rt)
                 return host_dst(s, rd);
-        if (s->owner[slot] != (int8_t)rs)
-                return host_dst(s, rd);
-        if (s->lastuse[rs] != (uint8_t)s->node)
-                return host_dst(s, rd);
-        if (s->where[rd] == (int8_t)slot)
-                return host_dst(s, rd);
+        if (!can_take_over(s, rd, rs, hsrc)) {
+                if (!can_take_over(s, rd, rt, ht))
+                        return host_dst(s, rd);
+                hsrc = ht;
+        }
+        slot = (int)hsrc - ALLOC_FIRST;
 
         /* rd's previous home, if it had one, holds a value this node is about
          * to overwrite in full.  Dropping it needs no writeback for the same
@@ -474,7 +636,7 @@ static int8_t host_dst_co(allocator *s, unsigned rd, unsigned rs, int8_t hsrc)
                 s->where[rd]  = -1;
         }
 
-        evict(s, slot);
+        evict_at(s, slot, s->node + 1);
         s->owner[slot]  = (int8_t)rd;
         s->used[slot]   = 1;
         s->where[rd]    = (int8_t)slot;
@@ -485,6 +647,11 @@ static int8_t host_dst_co(allocator *s, unsigned rd, unsigned rs, int8_t hsrc)
         s->defined[rd]  = 1;
         touch(s, slot);
         return (int8_t)(ALLOC_FIRST + slot);
+}
+
+static int8_t host_dst_co(allocator *s, unsigned rd, unsigned rs, int8_t hsrc)
+{
+        return host_dst_co2(s, rd, rs, hsrc, 0, -1);
 }
 
 /* Read and written both — the unaligned loads merge into their destination. */
@@ -513,10 +680,10 @@ static void scratch(allocator *s, ir_node *p, int k)
          * node wanting a working register is the commonest way a pin gets
          * spilled, and the old walk took whatever was oldest. */
         while (got < k) {
-                int h, best = -1, best_cost = 0, best_rank = 0;
+                int h, best = -1, best_key = 0;
 
                 for (h = 0; h < ALLOC_N; h++) {
-                        int cost, rank, i, taken = 0;
+                        int key, i, taken = 0;
 
                         if (h == ALLOC_SKIP)
                                 continue;       /* the high guest-file base */
@@ -534,14 +701,10 @@ static void scratch(allocator *s, ir_node *p, int k)
                         if (taken)
                                 continue;
 
-                        rank = rank_of(s, h);
-                        cost = lru_mode() ? 0 : evict_cost(s, h);
-
-                        if (best < 0 || cost < best_cost ||
-                            (cost == best_cost && rank < best_rank)) {
-                                best      = h;
-                                best_cost = cost;
-                                best_rank = rank;
+                        key = victim_key(s, h);
+                        if (best < 0 || key < best_key) {
+                                best     = h;
+                                best_key = key;
                         }
                 }
                 if (best < 0)
@@ -580,6 +743,16 @@ static void flush_c(allocator *s)
                         s->owner[h] = -1;
                         s->dirty[h] = 0;
                 }
+}
+
+static int is_pinned(int g)
+{
+        int h;
+
+        for (h = 0; h < ALLOC_N; h++)
+                if (ir_pin_cur[h] == (int8_t)g)
+                        return 1;
+        return 0;
 }
 
 static void flush(allocator *s)
@@ -625,9 +798,9 @@ static void flush(allocator *s)
                 if (live[h])
                         s->dirty[h] = 0;
 #endif
-                if (s->owner[h] >= 0 && (s->dirty[h] ||
-                    (ir_pin_region[h] && getenv("FGL_RPIN_SAFE")))) {
-                        fixup(s, s->owner[h], h, 1);
+                if (s->owner[h] >= 0 && s->dirty[h]) {
+                        if (next_read[s->node][s->owner[h]] != READ_NEVER)
+                                fixup(s, s->owner[h], h, 1);
                         s->dirty[h] = 0;
                         s->wrote[h] = 0;
                         s->last[h] = (uint8_t)s->node;
@@ -635,8 +808,15 @@ static void flush(allocator *s)
         }
 
         for (h = 0; h < ALLOC_N; h++)
-                if (ir_pin_cur[h] >= 0 && s->owner[h] != ir_pin_cur[h])
+                if (ir_pin_cur[h] >= 0 && s->owner[h] != ir_pin_cur[h] &&
+                    next_read[s->node][ir_pin_cur[h]] != READ_NEVER)
                         fixup(s, ir_pin_cur[h], h, 0);
+
+        /* What the rotating registers still hold, all of it stored above, for
+         * a range that can only be entered from this one. */
+        for (h = 0; h < ALLOC_N; h++)
+                s->a->left[h] = (int8_t)(ir_pin_cur[h] < 0 && s->owner[h] >= 0 &&
+                                         !is_pinned(s->owner[h]) ? s->owner[h] : -1);
 
         /* The entry state again, so a flush in the middle of a block leaves
          * the walk describing what the code actually holds. */
@@ -664,10 +844,11 @@ static void flush(allocator *s)
 
 void ir_allocate(ir_node *ir, int n, ir_alloc *out)
 {
-        ir_allocate_region(ir, n, out, 0);
+        ir_allocate_region(ir, n, out, 0, ALL_GUEST, NULL);
 }
 
-void ir_allocate_region(ir_node *ir, int n, ir_alloc *out, int first)
+void ir_allocate_region(ir_node *ir, int n, ir_alloc *out, int first,
+                        uint64_t live_out, const int8_t *held)
 {
         allocator s;
         int i;
@@ -679,7 +860,7 @@ void ir_allocate_region(ir_node *ir, int n, ir_alloc *out, int first)
 
         out->n_preload = 0;
         out->n_fix = 0;
-        if (first || getenv("FGL_RPIN_SAFE"))
+        if (first)
                 for (i = 0; i < ALLOC_N; i++)
                         if (ir_pin_region[i]) {
                                 ir_fixup *f = &out->preload[out->n_preload++];
@@ -740,18 +921,16 @@ void ir_allocate_region(ir_node *ir, int n, ir_alloc *out, int first)
                         touch(&s, i);
         s.a = out;
 
-        /* Last mention of each guest register, counting a write as a mention.
-         * Over-approximating what is live can only DECLINE a coalesce, never
-         * permit a wrong one, which is the right way round for a pass whose
-         * failure mode is publishing a register over a live value. */
-        memset(s.lastuse, 0xff, sizeof s.lastuse);
-        for (i = 0; i < n; i++) {
-                const ir_node *p = &ir[i];
+        /* `held`: the only way in is the range before, and this is what its
+         * flush left in the rotating registers, stored. */
+        for (i = 0; held && i < ALLOC_N; i++)
+                if (held[i] >= 0 && s.owner[i] < 0 && s.where[held[i]] < 0) {
+                        s.owner[i] = held[i];
+                        s.where[held[i]] = (int8_t)i;
+                        s.used[i] = 1;
+                }
 
-                if (p->rs <= GUEST_HI) s.lastuse[p->rs] = (uint8_t)i;
-                if (p->rt <= GUEST_HI) s.lastuse[p->rt] = (uint8_t)i;
-                if (p->rd <= GUEST_HI) s.lastuse[p->rd] = (uint8_t)i;
-        }
+        next_read_build(&s, ir, n, live_out);
 
         for (i = 0; i < n; i++) {
                 ir_node *p = &ir[i];
@@ -761,7 +940,7 @@ void ir_allocate_region(ir_node *ir, int n, ir_alloc *out, int first)
                 switch (p->op) {
                 case IR_MOVE:
                         p->hs = host_src(&s, p->rs);
-                        p->hd = host_dst(&s, p->rd);
+                        p->hd = host_dst_co(&s, p->rd, p->rs, p->hs);
                         break;
 
                 case IR_SET:
@@ -778,7 +957,11 @@ void ir_allocate_region(ir_node *ir, int n, ir_alloc *out, int first)
                 case IR_ALU:
                         p->hs = host_src(&s, p->rs);
                         p->ht = host_src(&s, p->rt);
-                        p->hd = host_dst_co(&s, p->rd, p->rs, p->hs);
+                        if (p->sub == ALU_SLT || p->sub == ALU_SLTU)
+                                p->hd = host_dst_co(&s, p->rd, p->rs, p->hs);
+                        else
+                                p->hd = host_dst_co2(&s, p->rd, p->rs, p->hs,
+                                                     p->rt, p->ht);
                         break;
 
                 case IR_SHIFT_REG:
@@ -817,7 +1000,7 @@ void ir_allocate_region(ir_node *ir, int n, ir_alloc *out, int first)
 
                 case IR_SHIFT_IMM:
                         p->ht = host_src(&s, p->rt);
-                        p->hd = host_dst(&s, p->rd);
+                        p->hd = host_dst_co(&s, p->rd, p->rt, p->ht);
                         break;
 
                 case IR_MULDIV:

@@ -1,7 +1,7 @@
 /* The allocation pass: guest registers into host registers, one linear walk.
  * Writes only the per-node operand locations; a negative answer means "still in
  * the state block" and the emitter's memory path is the fallback.
- * r3-r12, LRU by a nibble-packed permutation table: the victim is rank 0.
+ * r4-r12; the victim is the cheapest to evict, then the value read latest, then the oldest.
  * Traffic comes out as (guest, host) pairs: preloads at block entry, fixups
  * charged to the node they precede (writeback on eviction/exit, reload on reuse).
  */
@@ -57,6 +57,7 @@ typedef struct {
         int      n_preload;
         ir_fixup fix[ALLOC_MAX_FIXUPS];
         int      n_fix;         /* in emission order: sorted by `at` */
+        int8_t   left[ALLOC_N]; /* guest register each rotating slot holds after the last flush, -1 none */
 } ir_alloc;
 
 /* Allocate registers for `n` nodes, filling each node's `ad`/`as`/`at`/`sc[]` and `out` with the traffic. */
@@ -64,7 +65,12 @@ void ir_allocate(ir_node *ir, int n, ir_alloc *out);
 
 /* Region pins: `extra[h]` is a guest register for free slot h, or -1.  `first` = the region's entry range. */
 void ir_pin_set_region(const int8_t *extra);
-void ir_allocate_region(ir_node *ir, int n, ir_alloc *out, int first);
+/* `live_out`: guest registers something after the range may read.  `held`: the previous range's `left`
+ * when that range is the only way in, else NULL. */
+void ir_allocate_region(ir_node *ir, int n, ir_alloc *out, int first,
+                        uint64_t live_out, const int8_t *held);
+/* Guest registers `n` nodes may read before writing, given what is live after them. */
+uint64_t ir_live_in(const ir_node *ir, int n, uint64_t live_out);
 extern int8_t  ir_pin_cur[ALLOC_N];
 extern uint8_t ir_pin_region[ALLOC_N];
 

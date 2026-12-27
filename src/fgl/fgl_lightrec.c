@@ -721,7 +721,77 @@ struct fgl_range {
 	unsigned  n_ops;
 	uint32_t  pc;
 	unsigned  stop;         /* FGL_STOP_*, for FGL_DUMP_PC */
+	uint64_t  live_out;     /* guest registers read after the range */
+	int       only_prev;    /* entered from the range before and nowhere else */
 };
+
+/* The node that decides where a range goes, or NULL when that is not known
+ * here.  The same backward scan as fgl_emit's. */
+static const ir_node *fgl_range_transfer(const struct fgl_range *r)
+{
+	int i;
+
+	for (i = r->n - 1; i >= 0; i--) {
+		if (r->ir[i].op == IR_JUMP || r->ir[i].op == IR_COND)
+			return &r->ir[i];
+		if (r->ir[i].op == IR_CAPTURE || r->ir[i].op == IR_EXIT ||
+		    r->ir[i].op == IR_STOP)
+			break;
+	}
+	return NULL;
+}
+
+/* What each range has to leave behind.  Everything, on a way out of the
+ * block; on an edge to another range, what that range may read. */
+static void fgl_range_liveness(struct fgl_range *r, int nr)
+{
+	uint64_t in[FGL_MAX_RANGES] = { 0 };
+	int succ[FGL_MAX_RANGES][2], preds[FGL_MAX_RANGES] = { 0 };
+	int i, k, a, changed;
+
+	for (i = 0; i < nr; i++) {
+		const ir_node *t = fgl_range_transfer(&r[i]);
+
+		succ[i][0] = succ[i][1] = -1;
+		for (k = 0; t && k < nr; k++) {
+			if (t->imm == r[k].pc)
+				succ[i][0] = k;
+			if (t->op == IR_COND && t->imm2 == r[k].pc)
+				succ[i][1] = k;
+		}
+		if (t && t->op == IR_JUMP)
+			succ[i][1] = succ[i][0];
+		/* Ways in, from any transfer in the range: 1 from the range
+		 * before by its last word, 2 anything else. */
+		for (a = 0; a < r[i].n; a++) {
+			const ir_node *p = &r[i].ir[a];
+
+			if (p->op != IR_JUMP && p->op != IR_COND)
+				continue;
+			for (k = 0; k < nr; k++)
+				if (p->imm == r[k].pc ||
+				    (p->op == IR_COND && p->imm2 == r[k].pc))
+					preds[k] |= k == i + 1 && p == t ? 1 : 2;
+		}
+	}
+
+	do {
+		changed = 0;
+		for (i = nr - 1; i >= 0; i--) {
+			uint64_t out = 0, v;
+
+			for (a = 0; a < 2; a++)
+				out |= succ[i][a] < 0 ? ~0ull : in[succ[i][a]];
+			r[i].live_out = out;
+			v = ir_live_in(r[i].ir, r[i].n, out);
+			changed |= v != in[i];
+			in[i] = v;
+		}
+	} while (changed);
+
+	for (i = 0; i < nr; i++)
+		r[i].only_prev = i > 0 && preds[i] == 1;
+}
 
 static int fgl_region_off(void)
 {
@@ -1077,9 +1147,11 @@ void *fgl_compile_block(struct lightrec_cstate *cstate, struct block *block,
 				ALLOC_FIRST + 0, extra[0], ALLOC_FIRST + 1, extra[1],
 				ALLOC_FIRST + 2, extra[2]);
 	}
+	fgl_range_liveness(ranges, nr);
 	for (i = 0; i < nr; i++) {
 		ir_allocate_region(ranges[i].ir, ranges[i].n, &ranges[i].alloc,
-				   i == 0);
+				   i == 0, ranges[i].live_out,
+				   ranges[i].only_prev ? ranges[i - 1].alloc.left : NULL);
 		label_pcs[i] = ranges[i].pc;
 		if (getenv("FGL_RPIN_DBG") && atoi(getenv("FGL_RPIN_DBG")) > 1 &&
 		    ir_pin_region[0] + ir_pin_region[1] + ir_pin_region[2]) {
