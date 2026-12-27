@@ -2995,14 +2995,26 @@ static void ft_quick_update_window(void)
 	}
 }
 
+static uint16_t clip_hres, clip_vres;	/* the screen size clip_* was made for */
+
 static void pvr_update_clip_test(void)
 {
+	clip_hres = gpu.screen.hres;
+	clip_vres = gpu.screen.vres;
 	pvr.clip_test = pvr_clip_test();
 	pvr.clip_x1 = pvr.draw_x1 <= 0 ? INT16_MIN : pvr.draw_x1;
 	pvr.clip_y1 = pvr.draw_y1 <= 0 ? INT16_MIN : pvr.draw_y1;
 	pvr.clip_x2 = pvr.draw_x2 >= gpu.screen.hres ? INT16_MAX : pvr.draw_x2;
 	pvr.clip_y2 = pvr.draw_y2 >= gpu.screen.vres ? INT16_MAX : pvr.draw_y2;
 	ft_quick_update_window();
+}
+
+/* The game can change the screen size without setting the draw area again. */
+static inline void pvr_check_screen_size(void)
+{
+	if (WITH_CLIPPING && unlikely(clip_hres != gpu.screen.hres
+				      || clip_vres != gpu.screen.vres))
+		pvr_update_clip_test();
 }
 
 /* FAST POLY PATH. The common polygon (opaque, no mask bits, fully inside the draw
@@ -4357,6 +4369,7 @@ static void process_gpu_commands(void)
 #endif
 
 	SNAPCNT(10, 1);
+	pvr_check_screen_size();
 	for (cmd_offt = 0; cmd_offt < pvr.cmdbuf_offt; cmd_offt += 1 + len) {
 		pbuffer = (const union PacketBuffer *)&cmdbuf[cmd_offt];
 		SNAPCNT(0, 1);
@@ -4403,6 +4416,8 @@ static void draw_direct_update(void)
 	/* Anything queued by an earlier list comes first */
 	if (draw_direct && pvr.cmdbuf_offt)
 		process_gpu_commands();
+
+	pvr_check_screen_size();
 }
 
 /* Append n words to cmdbuf. cmdbuf is only ever filled forward, so a word that starts a
