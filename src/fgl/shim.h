@@ -31,6 +31,16 @@ void fgl_shim_call(void);
  */
 void fgl_shim_call_st(void);
 
+/* Hardware loads: the common registers in asm, the rest through fgl_shim_call.
+ *      in    r1 = the guest address
+ *      out   r0 = the value, extended to 32 bits
+ */
+void fgl_hw_lb(void);
+void fgl_hw_lbu(void);
+void fgl_hw_lh(void);
+void fgl_hw_lhu(void);
+void fgl_hw_lw(void);
+
 /* The GTE.
  *      in    r0 = the callee (from gte_fpu_resolve at compile time), r1 = the COP2 command word
  *      the callee sees  f(r4 = &regs.cp2d, r5 = the command word)

@@ -113,6 +113,176 @@ _fgl_shim_call_st:
 	SHIM_LEAVE
 	.size	_fgl_shim_call_st, . - _fgl_shim_call_st
 
+/* (e) Hardware loads that never leave asm.
+ *      entry   r1 = guest address
+ *      exit    r0 = the value, extended to 32 bits
+ * Not the C ABI: only r0, r1, T and MACL change.  Handles what
+ * can be read without moving the clock or raising an interrupt: 1f801060-ff
+ * (I_STAT, I_MASK, DMA) and the root counters' count, mode and target.
+ * Everything else goes to the C function through _fgl_shim_call with r1 as it
+ * came.  The guest clock is computed, not settled, so the meter and
+ * the cycle pair are left alone.
+ *
+ * Rcnt is 28 bytes: mode +0, target +2, rate +4, cycleStart +24.  plugin.c
+ * asserts that and FGL_PSXREGS_CYCLE. */
+
+.macro	HW_LOAD name, cfn, load, ext
+	.align	5
+	.globl	\name
+	.type	\name, @function
+\name:
+	mov	r1, r0
+	mov.l	r2, @-r15
+	shll2	r0
+	mov.l	.Lio\@, r2
+	shll	r0			/* the segment bits are gone */
+	sub	r2, r0
+	mov	#1, r2
+	shlr2	r0
+	shll8	r2
+	shlr	r0			/* offset from 1f801000 */
+	cmp/hs	r2, r0
+	bt	.Lrcnt\@
+	mov	#0x60, r2
+	cmp/hs	r2, r0
+	bf	.Lslow\@
+
+	mov.l	.Lpsxh\@, r2
+	mov.l	@r2, r2
+	add	r0, r2
+	mov.w	.Lk\@, r0
+	\load	@(r0, r2), r0
+	\ext	r0, r0
+	rts
+	 mov.l	@r15+, r2
+
+.Lrcnt\@:
+	add	#-128, r0
+	mov	#0x30, r2
+	add	#-128, r0		/* counter * 16 + register */
+	cmp/hs	r2, r0
+	bt	.Lslow\@
+	mov	r0, r2
+	shlr2	r2
+	tst	#15, r0
+	bf	.Lfield\@
+
+	/* The count: (now - cycleStart) / rate. */
+	mov	r2, r0			/* counter * 4 */
+	shll2	r2
+	shll	r2
+	sub	r0, r2			/* counter * 28 */
+	mov.l	.Lrcnts\@, r0
+	add	r0, r2
+	mov.l	@(4, r2), r0
+	cmp/eq	#1, r0
+	bt	1f
+	cmp/eq	#8, r0
+	bf	.Lslow\@		/* a real divide */
+1:	mov.l	@(FGL_AT_METER_BASE * 4, gbr), r0
+	sub	r14, r0
+	mov	r0, r1
+	mov.l	@((FGL_AT_CYCLES + 1) * 4, gbr), r0
+	mul.l	r0, r1
+	mov.l	@(FGL_AT_CURRENT_CYCLE * 4, gbr), r0
+	sts	macl, r1
+	add	r0, r1
+	mov.l	.Lcycle\@, r0
+	shlr8	r1
+	mov.l	@r0, r0
+	shlr2	r1			/* cycles since psxRegs.cycle */
+	add	r0, r1
+	mov.l	@(24, r2), r0
+	sub	r0, r1
+	mov.l	@(4, r2), r0
+	cmp/eq	#1, r0
+	bt	2f
+	shlr2	r1
+	shlr	r1
+2:	extu.w	r1, r0
+	\ext	r0, r0
+	rts
+	 mov.l	@r15+, r2
+
+.Lfield\@:
+	and	#15, r0
+	cmp/eq	#8, r0
+	bt	.Ltarget\@
+	cmp/eq	#4, r0
+	bf	.Lslow\@
+
+	/* The mode.  Reading it clears its two "reached" bits. */
+	mov	r2, r0			/* counter * 4 + 1 */
+	shll2	r2
+	shll	r2
+	sub	r0, r2			/* counter * 28 + 7 */
+	mov.l	.Lrcnts\@, r0
+	add	#-7, r2
+	add	r0, r2
+	mov.w	@r2, r0
+	extu.w	r0, r1
+	mov.w	.Lclear\@, r0
+	and	r1, r0
+	mov.w	r0, @r2
+	\ext	r1, r0
+	rts
+	 mov.l	@r15+, r2
+
+.Ltarget\@:
+	mov	r2, r0			/* counter * 4 + 2 */
+	shll2	r2
+	shll	r2
+	sub	r0, r2			/* counter * 28 + 14 */
+	mov.l	.Lrcnts\@, r0
+	add	#-12, r2
+	add	r0, r2
+	mov.w	@r2, r0
+	extu.w	r0, r0
+	\ext	r0, r0
+	rts
+	 mov.l	@r15+, r2
+
+.Lslow\@:
+	mov.l	.Lcfn\@, r0
+	bra	_fgl_shim_call
+	 mov.l	@r15+, r2
+
+.Lk\@:		.word	0x1000
+.Lclear\@:	.word	0xe7ff
+	.align	2
+.Lio\@:		.long	0xfc008000	/* 1f801000 << 3 */
+.Lpsxh\@:	.long	_psxH
+.Lrcnts\@:	.long	_rcnts
+.Lcycle\@:	.long	_psxRegs + FGL_PSXREGS_CYCLE
+.Lcfn\@:	.long	\cfn
+	.size	\name, . - \name
+.endm
+
+	/* `mov r0, r0` where the loaded value needs no extension. */
+	HW_LOAD	_fgl_hw_lhu, _lightrec_hw_lhu, mov.w, extu.w
+	HW_LOAD	_fgl_hw_lw,  _lightrec_hw_lw,  mov.l, mov
+	HW_LOAD	_fgl_hw_lh,  _lightrec_hw_lh,  mov.w, exts.w
+
+/* Bytes always go to C. */
+	.align	2
+	.globl	_fgl_hw_lb
+	.type	_fgl_hw_lb, @function
+_fgl_hw_lb:
+	mov.l	1f, r0
+	bra	_fgl_shim_call
+	 nop
+	.size	_fgl_hw_lb, . - _fgl_hw_lb
+	.globl	_fgl_hw_lbu
+	.type	_fgl_hw_lbu, @function
+_fgl_hw_lbu:
+	mov.l	2f, r0
+	bra	_fgl_shim_call
+	 nop
+	.size	_fgl_hw_lbu, . - _fgl_hw_lbu
+	.align	2
+1:	.long	_lightrec_hw_lb
+2:	.long	_lightrec_hw_lbu
+
 /* (c) GTE body, `f(psxCP2Regs *, u32 op)`.
  *      entry   r0 = callee, r1 = COP2 command word
  *      exit    nothing

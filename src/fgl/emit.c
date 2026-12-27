@@ -2919,8 +2919,9 @@ static void emit_hw_load(fgl_emitter *e, const ir_node *p)
 	 * for the address it is about to dereference. */
 	emit_addr_raw(e, p, FGL_R_T1, FGL_R_XFER);
 
-	emit_svc(e, FGL_SVC_SHIM_CALL, rs);
-	emit_svc(e, FGL_SVC_HW_LOAD + (unsigned)p->sub, FGL_R_XFER);
+	/* The routine takes the address in r1 and goes to C by itself for the
+	 * registers it does not handle. */
+	emit_svc(e, FGL_SVC_HW_LOAD + (unsigned)p->sub, rs);
 	emit_jsr_slot(e, rs);
 
 	/* The value comes back in r0, and from here this is the tail of an

@@ -86,11 +86,11 @@ void fgl_run_fill_targets(fgl_targets *t)
 	t->shim_divu    = (u32)(uintptr_t)fgl_shim_divu;
 	t->shim_div     = (u32)(uintptr_t)fgl_shim_div;
 
-	t->hw_load[MEM_B]  = (u32)(uintptr_t)lightrec_hw_lb;
-	t->hw_load[MEM_BU] = (u32)(uintptr_t)lightrec_hw_lbu;
-	t->hw_load[MEM_H]  = (u32)(uintptr_t)lightrec_hw_lh;
-	t->hw_load[MEM_HU] = (u32)(uintptr_t)lightrec_hw_lhu;
-	t->hw_load[MEM_W]  = (u32)(uintptr_t)lightrec_hw_lw;
+	t->hw_load[MEM_B]  = (u32)(uintptr_t)fgl_hw_lb;
+	t->hw_load[MEM_BU] = (u32)(uintptr_t)fgl_hw_lbu;
+	t->hw_load[MEM_H]  = (u32)(uintptr_t)fgl_hw_lh;
+	t->hw_load[MEM_HU] = (u32)(uintptr_t)fgl_hw_lhu;
+	t->hw_load[MEM_W]  = (u32)(uintptr_t)fgl_hw_lw;
 
 	t->hw_store[MEM_B] = (u32)(uintptr_t)lightrec_hw_sb;
 	t->hw_store[MEM_H] = (u32)(uintptr_t)lightrec_hw_sh;

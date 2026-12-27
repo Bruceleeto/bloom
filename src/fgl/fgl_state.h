@@ -381,6 +381,9 @@
 
 #define FGL_STATE_WORDS (FGL_AT_EXIT_FLAGS + 1u)
 
+/* offsetof(psxRegisters, cycle), for shim.S.  plugin.c asserts it. */
+#define FGL_PSXREGS_CYCLE 528
+
 /* What the core has to reserve in struct lightrec_state::backend[] for this
  * backend: the cycle table plus the seven words after it.  Passed to
  * lightrec as LIGHTREC_BACKEND_WORDS and asserted in fgl_lightrec.c. */

@@ -348,14 +348,58 @@ static u8 hw_read_byte(struct lightrec_state *state, u32 op, void *host, u32 mem
 
 #include "../psxcounters.h"
 
+#ifdef LIGHTREC_WITH_FGL
+#include "../../../../src/fgl/fgl_state.h"
+
+/* src/fgl/shim.S reads these from assembly. */
+_Static_assert(sizeof(Rcnt) == 28 && offsetof(Rcnt, mode) == 0 &&
+	       offsetof(Rcnt, target) == 2 && offsetof(Rcnt, rate) == 4 &&
+	       offsetof(Rcnt, cycleStart) == 24, "shim.S: Rcnt layout");
+_Static_assert(offsetof(psxRegisters, cycle) == FGL_PSXREGS_CYCLE,
+	       "shim.S: psxRegs.cycle");
+#endif
+
+/* Registers psxHwRead16()/psxHwRead32() read straight from memory: everything below
+ * the root counters but the serial ports. That includes I_STAT, I_MASK and the DMA
+ * registers. Reading one doesn't depend on the clock and can't raise an interrupt. */
+static inline bool hw_reg_is_plain(u32 mem)
+{
+	return (mem - 0x1f801000 < 0x40) || (mem - 0x1f801060 < 0xa0);
+}
+
+/* Reading a root counter's count needs the current clock, but moves nothing: no event
+ * is rescheduled and no interrupt raised. Lend it the clock instead of a full
+ * transition both ways. */
+static inline u32 hw_read_rcnt(struct lightrec_state *state, u32 mem)
+{
+	u32 val, cycle = psxRegs.cycle;
+
+	psxRegs.cycle = cycle + lightrec_current_cycle_count(state) / 1024;
+
+	switch ((mem >> 4) & 3) {
+	case 0: val = psxRcntRcount0(); break;
+	case 1: val = psxRcntRcount1(); break;
+	default: val = psxRcntRcount2(); break;
+	}
+
+	psxRegs.cycle = cycle;
+
+	return val;
+}
+
 static u16 hw_read_half(struct lightrec_state *state,
 			u32 op, void *host, u32 mem)
 {
 	u16 val;
 
+	if (hw_reg_is_plain(mem))
+		return psxHu16(mem);
+
 	/* Root counter mode and target are plain fields: no clock sync needed.
 	 * (Spyro polls counter 2 hundreds of times per frame.) */
 	switch (mem) {
+	case 0x1f801100: case 0x1f801110: case 0x1f801120:
+		return hw_read_rcnt(state, mem);
 	case 0x1f801104: case 0x1f801114: case 0x1f801124:
 		return psxRcntRmode((mem >> 4) & 3);
 	case 0x1f801108: case 0x1f801118: case 0x1f801128:
@@ -376,6 +420,14 @@ static u32 hw_read_word(struct lightrec_state *state,
 {
 	static u32 old_cycle, oldold_cycle, old_gpusr;
 	u32 val, diff;
+
+	if (hw_reg_is_plain(mem))
+		return psxHu32(mem);
+
+	switch (mem) {
+	case 0x1f801100: case 0x1f801110: case 0x1f801120:
+		return hw_read_rcnt(state, mem);
+	}
 
 	lightrec_tansition_to_pcsx(state);
 
