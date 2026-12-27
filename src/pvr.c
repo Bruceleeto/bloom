@@ -88,14 +88,15 @@ void sh4snap_pvr_idle(void);
 
 /* DIRECT_GP0: draw each GP0 command when do_cmd_list() receives it, instead
  * of copying it to cmdbuf and parsing it again at the end of the frame. Same
- * commands, same order, same TA stream. */
+ * commands, same order, same TA stream. Only when that can't stall: if the
+ * PVR can't take a new scene yet, the commands are queued (see draw_direct). */
 /* STUB_TEX: experiment only. No texture/palette uploads, no codebook search,
  * no VRAM-write invalidation: textures render wrong, to measure their cost. */
 #ifndef STUB_TEX
 #define STUB_TEX 0
 #endif
 #ifndef DIRECT_GP0
-#define DIRECT_GP0 0
+#define DIRECT_GP0 1
 #endif
 /* FLOOR_TEST: throwaway measurement. Every GP0 polygon goes from the PS1 command
  * list straight to the TA: no copy to cmdbuf, no second parse, no texture, clip,
@@ -3850,9 +3851,10 @@ static bool fast_sprite(const uint32_t *buf, uint32_t cmd)
 }
 
 /* One GP0 command, in list order. Called from process_gpu_commands() for
- * anything queued in cmdbuf, and straight from do_cmd_list() (DIRECT_GP0). */
-__pvr
-static __attribute__((always_inline)) inline void
+ * anything queued in cmdbuf, and straight from do_cmd_list() (DIRECT_GP0).
+ * One copy: it is large, and the fast path keeps most polygons out of it. */
+__pvr __noinline
+static void
 process_gpu_command(const union PacketBuffer *pbuffer, uint32_t cmd,
 		    unsigned int len_polyline, bool fast_tried)
 {
@@ -4367,6 +4369,24 @@ static void process_gpu_commands(void)
 	pvr.cmdbuf_offt = 0;
 }
 
+/* DIRECT_GP0: draw commands as they are read, for the current list. */
+static bool draw_direct;
+static bool in_batch;	/* renderer_batch_begin() already decided */
+static unsigned int matrix_depth;	/* see matrix_save() */
+
+/* Called with the renderer matrix loaded, at the start of a list. Starting a scene
+ * waits until the PVR took the previous one, which can be as late as the next vblank;
+ * don't make the emulated CPU wait for that, queue the commands as before. */
+static void draw_direct_update(void)
+{
+	draw_direct = !SNAP_NO_PVR
+		&& (!pvr.new_frame || pvr_check_ready() == 0);
+
+	/* Anything queued by an earlier list comes first */
+	if (draw_direct && pvr.cmdbuf_offt)
+		process_gpu_commands();
+}
+
 /* Append n words to cmdbuf. cmdbuf is only ever filled forward, so a word that starts a
  * cache line starts a line with no data yet: movca.l allocates it without reading it from RAM
  * (memcpy's store would miss and fetch the line first). Inline: most commands are 4-13 words. */
@@ -4403,8 +4423,12 @@ int do_cmd_list(uint32_t *list, int list_len,
 	const union PacketBuffer *pbuffer;
 	unsigned int i, len_polyline = 2;
 
-	if (DRAW_IN_LIST)
+	if (DRAW_IN_LIST) {
 		matrix_save();
+		if (DIRECT_GP0 && !in_batch)
+			draw_direct_update();
+	}
+	const bool direct = DIRECT_GP0 && draw_direct;
 
 	for (; list < list_end; list += 1 + len)
 	{
@@ -4425,18 +4449,26 @@ int do_cmd_list(uint32_t *list, int list_len,
 			continue;
 		}
 
-		if (!DIRECT_GP0 && likely((cmd & 0xe0) == 0x20)) {
-			/* Polygon: copy it and charge its GPU time; nothing
-			 * else in the loop below applies to GP0 20-3f. */
+		if (likely((cmd & 0xe0) == 0x20)) {
+			/* Polygon: draw or copy it and charge its GPU time;
+			 * nothing else in the loop below applies to GP0 20-3f. */
 			len = cmd_lengths[cmd];
 			if (unlikely(list + 1 + len > list_end)) {
 				cmd = -1;
 				break;
 			}
-			if (unlikely(pvr.cmdbuf_offt + len >= __array_size(cmdbuf)))
-				renderer_flush_queues();
-			cmdbuf_append(&cmdbuf[pvr.cmdbuf_offt], list, len + 1);
-			pvr.cmdbuf_offt += len + 1;
+			if (likely(direct)) {
+				const bool fast = FAST_POLY && !(cmd & 0x02);
+
+				if (!fast || !fast_poly(list, cmd))
+					process_gpu_command((const union PacketBuffer *)list,
+							    cmd, 0, fast);
+			} else {
+				if (unlikely(pvr.cmdbuf_offt + len >= __array_size(cmdbuf)))
+					renderer_flush_queues();
+				cmdbuf_append(&cmdbuf[pvr.cmdbuf_offt], list, len + 1);
+				pvr.cmdbuf_offt += len + 1;
+			}
 			gput_sum(cpu_cycles_sum, cpu_cycles, poly_gput[(cmd >> 2) & 5]);
 			continue;
 		}
@@ -4465,7 +4497,7 @@ int do_cmd_list(uint32_t *list, int list_len,
 
 		pbuffer = (const union PacketBuffer *)list;
 
-		if (DIRECT_GP0 && !SNAP_NO_PVR) {
+		if (direct) {
 			process_gpu_command(pbuffer, cmd, len_polyline, false);
 		} else {
 			if (unlikely(pvr.cmdbuf_offt + len >= __array_size(cmdbuf))) {
@@ -4771,7 +4803,6 @@ static void pvr_render_modifier_volumes(void)
  * (DIRECT_GP0 draws from do_cmd_list), and renderer_flush_queues() or
  * do_cmd_list() inside it must not save the renderer's own matrix as the
  * guest's. */
-static unsigned int matrix_depth;
 
 static void matrix_save(void)
 {
@@ -4789,12 +4820,87 @@ static void matrix_restore(void)
 
 void renderer_batch_begin(void)
 {
-	if (DRAW_IN_LIST)
+	if (DRAW_IN_LIST) {
 		matrix_save();
+		if (DIRECT_GP0)
+			draw_direct_update();
+		in_batch = true;
+	}
+}
+
+/* GPUdmaChain()'s inner loop: draws the nodes that hold exactly one polygon or
+ * rectangle, which is nearly all of them, without the per-node work of
+ * do_cmd_list(). Returns the address of the first node that is anything else, or
+ * the end mark. The GPU time adds up as it does there. Only between
+ * renderer_batch_begin() and renderer_batch_end(). */
+__attribute__((section(".text.gpuchain")))
+uint32_t renderer_fast_chain(uint32_t *rambase, uint32_t addr,
+			     int *cycles_sum, int *cycles_last)
+{
+	uint32_t loop_addr = addr;
+	unsigned int count = 0, loop_count = 32;
+	int sum = *cycles_sum + *cycles_last, last = *cycles_last;
+
+	if (!DIRECT_GP0 || FLOOR_TEST || !FAST_POLY || !draw_direct)
+		return addr;
+
+	do {
+		const uint32_t *node = rambase + (addr & 0x1fffff) / 4;
+		uint32_t head = node[0], len = head >> 24, next = head & 0xffffff, cmd;
+
+		__builtin_prefetch(rambase + (next & 0x1fffff) / 4);
+
+		if (len) {
+			cmd = node[1] >> 24;
+			if (cmd - 0x20 >= 0x60 || cmd_lengths[cmd] + 1u != len)
+				break;
+
+			if (likely((cmd & 0xe0) == 0x20)) {
+				last = poly_gput[(cmd >> 2) & 5];
+				if (unlikely(cmd & 0x02))
+					process_gpu_command((const union PacketBuffer *)&node[1],
+							    cmd, 0, false);
+				else if (!fast_poly(&node[1], cmd))
+					process_gpu_command((const union PacketBuffer *)&node[1],
+							    cmd, 0, true);
+			} else if ((cmd & 0xf8) == 0x60 || (cmd & 0xf8) == 0x70
+				   || (cmd & 0xf8) == 0x78) {
+				if (cmd >= 0x78)
+					last = gput_sprite(16, 16);
+				else if (cmd >= 0x70)
+					last = gput_sprite(8, 8);
+				else if (cmd & 0x04)
+					last = gput_sprite(node[4] & 0xffff, node[4] >> 16);
+				else
+					last = gput_sprite(node[3] & 0xffff, node[3] >> 16);
+				process_gpu_command((const union PacketBuffer *)&node[1],
+						    cmd, 0, false);
+			} else {
+				break;	/* lines and dots */
+			}
+			sum += 5 + len + last;
+		}
+		sum += 10;
+
+		addr = next;
+		if (unlikely(addr == loop_addr)) {
+			addr = 0xffffff;	/* the list goes round in circles */
+			break;
+		}
+		if (unlikely(++count == loop_count)) {
+			loop_addr = addr;
+			loop_count *= 2;
+		}
+	} while (!(addr & 0x800000));
+
+	*cycles_sum = sum - last;
+	*cycles_last = last;
+	return addr;
 }
 
 void renderer_batch_end(void)
 {
+	in_batch = false;
 	if (DRAW_IN_LIST)
 		matrix_restore();
 }

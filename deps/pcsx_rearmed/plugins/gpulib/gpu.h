@@ -136,6 +136,8 @@ void renderer_sync_ecmds(uint32_t * ecmds);
 void renderer_update_caches(int x, int y, int w, int h, int state_changed);
 void renderer_flush_queues(void);
 void renderer_batch_begin(void);
+uint32_t renderer_fast_chain(uint32_t *rambase, uint32_t addr,
+	int *cycles_sum, int *cycles_last);
 void renderer_batch_end(void);
 void renderer_set_interlace(int enable, int is_odd);
 void renderer_set_config(const struct rearmed_cbs *config);

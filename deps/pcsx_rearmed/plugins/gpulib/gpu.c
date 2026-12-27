@@ -805,6 +805,18 @@ long GPUdmaChain(uint32_t *rambase, uint32_t start_addr,
   addr = ld_addr = start_addr & 0xffffff;
   for (count = 0; (addr & 0x800000) == 0; count++)
   {
+    if (likely(!progress_addr && !gpu.cmd_len && !gpu.dma.h && !gpu.frameskip.active)) {
+      // Runs of plain primitives, which is most of a list.
+      uint32_t first = addr;
+      addr = renderer_fast_chain(rambase, addr, &cpu_cycles_sum, &cpu_cycles_last);
+      if (addr != first) {
+        gpu.state.fb_dirty = 1;
+        status_stale = 1;
+        if (addr & 0x800000)
+          break;
+      }
+    }
+
     list = rambase + (addr & 0x1fffff) / 4;
     len = LE32TOH(list[0]) >> 24;
     addr = LE32TOH(list[0]) & 0xffffff;
