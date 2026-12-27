@@ -1932,7 +1932,9 @@ static void shift_const(fgl_emitter *e, int rn, unsigned k, int dir)
 	for (n = k / 16; n--;) dir == SH_LL ? sh4_emit_shll16(&e->cg, rn) : sh4_emit_shlr16(&e->cg, rn);
 	for (n = (k % 16) / 8; n--;) dir == SH_LL ? sh4_emit_shll8(&e->cg, rn) : sh4_emit_shlr8(&e->cg, rn);
 	for (n = (k % 8) / 2; n--;) dir == SH_LL ? sh4_emit_shll2(&e->cg, rn) : sh4_emit_shlr2(&e->cg, rn);
-	for (n = k % 2; n--;) dir == SH_LL ? sh4_emit_shll(&e->cg, rn) : sh4_emit_shlr(&e->cg, rn);
+	/* Not `shll`: that writes T, and a branch's comparison parked across a
+	 * delay slot then has to be saved and restored, four instructions. */
+	for (n = k % 2; n--;) dir == SH_LL ? sh4_emit_add_reg(&e->cg, rn, rn) : sh4_emit_shlr(&e->cg, rn);
 }
 
 /* ---------------------------------------------------------------- */
@@ -1946,7 +1948,20 @@ static void shift_const(fgl_emitter *e, int rn, unsigned k, int dir)
  * destroy the other operand, and a working register is used instead. */
 static void alu_rr(fgl_emitter *e, int sub, int rd, int rs, int rt)
 {
-	int w = (rd == rt && rd != rs) ? FGL_R_T1 : rd;
+	int w;
+
+	/* The destination on the second operand: swap them where the order does
+	 * not matter, and turn a subtraction into rs + -rt. */
+	if (rd == rt && rd != rs && sub != ALU_SLT && sub != ALU_SLTU) {
+		if (sub == ALU_SUB) {
+			sh4_emit_neg(&e->cg, rt, rd);
+			sh4_emit_add_reg(&e->cg, rs, rd);
+			return;
+		}
+		rt = rs;
+		rs = rd;
+	}
+	w = rd;
 
 	switch (sub) {
 	case ALU_SLT:
@@ -2001,6 +2016,14 @@ static void alu_ri(fgl_emitter *e, int sub, int rd, int rs, uint32_t imm)
 		else
 			sh4_emit_cmphi(&e->cg, rs, FGL_R_T1);
 		sh4_emit_movt(&e->cg, rd);
+		return;
+	}
+
+	if (sub == ALU_AND && (imm == 0xff || imm == 0xffff)) {
+		if (imm == 0xff)
+			sh4_emit_extu_b(&e->cg, rs, rd);
+		else
+			sh4_emit_extu_w(&e->cg, rs, rd);
 		return;
 	}
 
@@ -3841,6 +3864,14 @@ static void emit_node(fgl_emitter *e, const ir_node *p)
 	case IR_COND: {
 		int taken;
 
+		/* Against $zero: `tst` instead of loading a zero to compare with. */
+		if ((p->sub == CC_EQ || p->sub == CC_NE) && (!p->rt || !p->rs)) {
+			rs = p->rt ? operand(e, p->ht, p->rt, FGL_R_XFER)
+				   : operand(e, p->hs, p->rs, FGL_R_XFER);
+			sh4_emit_tst(&e->cg, rs, rs);
+			goto compared;
+		}
+
 		rs = operand(e, p->hs, p->rs, FGL_R_XFER);
 		rt = (p->sub == CC_EQ || p->sub == CC_NE)
 			   ? operand(e, p->ht, p->rt, p->sc[0] ? p->sc[0] : FGL_R_T1)
@@ -3856,6 +3887,7 @@ static void emit_node(fgl_emitter *e, const ir_node *p)
 		default:     e->unsupported = 1; e->unsupported_op = p->op; return;
 		}
 
+compared:
 		/* T now says "the easy sense"; whether that is taken or not
 		 * depends on the condition, so the branch is chosen rather
 		 * than the comparison inverted. */
