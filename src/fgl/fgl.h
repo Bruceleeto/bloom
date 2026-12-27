@@ -352,6 +352,9 @@ typedef struct {
 	/* First word the peephole pass has not looked at yet (emit.c,
 	 * peep_hoist).  Advanced at every node boundary. */
 	int peep_at;
+	/* The guest register whose masked value r1 was last given, or 0
+	 * (emit.c, emit_base). */
+	unsigned base_reg;
 
 	/* --- REGION: SEVERAL BASIC BLOCKS IN ONE CODE BLOCK ---
 	 *

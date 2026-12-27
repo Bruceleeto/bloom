@@ -1672,6 +1672,10 @@ static void emit_addr_ex(fgl_emitter *e, const ir_node *p, int dst, int other,
 {
 	int32_t s = (int32_t)p->imm;
 
+	/* The `and` below would pass for emit_base's. */
+	if (dst == FGL_R_T1)
+		e->base_reg = 0;
+
 	if (e->cg.tagp && slot_stats_on()) {
 		addr_n++;
 		if (p->hs >= 0)                         addr_pin++;
@@ -1764,6 +1768,190 @@ static void emit_addr(fgl_emitter *e, const ir_node *p, int dst, int other)
 static void emit_addr_raw(fgl_emitter *e, const ir_node *p, int dst, int other)
 {
 	emit_addr_ex(e, p, dst, other, 0);
+}
+
+/* ---------------------------------------------------------------- */
+/* Base plus displacement                                            */
+/* ---------------------------------------------------------------- */
+
+/* THE BASE IS MASKED, NOT THE ADDRESS, AND IT STAYS IN r1.
+ *
+ * Masking `rs` and leaving the displacement to the access is what lets it use
+ * `mov.l @(disp,Rn)`, and it makes the masked base good for every other
+ * access off the same guest register: `lw 0(t8); lw 4(t8); lw 8(t8)` is one
+ * `mov`, one `and` and three loads.
+ *
+ * The two orders differ only when rs + imm crosses a 512 MB segment, which no
+ * access to real memory does.  $zero as a base is the exception (`lw -4($0)`)
+ * and takes emit_addr.
+ *
+ * r1 and not r0, because r0 is the index of `@(r0,Rn)`, the only register the
+ * byte and word displacement forms have, and the way in and out of the state
+ * block, so a run of LWC2 keeps its base too.
+ *
+ * FGL_SHARED_BASE 0 is the A/B. */
+#ifndef FGL_SHARED_BASE
+#define FGL_SHARED_BASE 1
+#endif
+
+/* Does r1 still hold what emit_base last put there?  The nearest word that
+ * writes r1 has to be its `and`.  Same rules as the peepholes above: nothing
+ * past `slot_floor`, and a word the decoder does not know (a call) is a wall.
+ * The guest register itself changing is emit_node's to report. */
+static int base_live(const fgl_emitter *e)
+{
+	int k;
+
+	for (k = here(e) - 1; k >= 0 && k >= e->slot_floor; k--) {
+		uint16_t w = word_at(e, k);
+		slot_info s;
+
+		slot_decode(w, &s);
+		if (s.unknown)
+			return 0;
+		if (s.wr & (1u << FGL_R_T1))
+			return w == SH4_NM(0x2009, FGL_R_T1, FGL_R_MASK);
+	}
+	return 0;
+}
+
+/* The register to address guest `rs` through: r1, or the register `rs` lives
+ * in when the address needs no mask.  Touches nothing but r1. */
+static int emit_base(fgl_emitter *e, const ir_node *p)
+{
+	uint8_t tag0 = e->cg.tag;
+
+	if (p->hint & FGL_H_NO_MASK) {
+		if (p->hs >= 0)
+			return p->hs;
+		e->base_reg = 0;
+		ld_guest(e, p->rs, FGL_R_T1);
+		return FGL_R_T1;
+	}
+
+	if (e->base_reg == p->rs && !e->cg.overflow && base_live(e))
+		return FGL_R_T1;
+
+	if (p->hs >= 0)
+		sh4_emit_mov_reg(&e->cg, p->hs, FGL_R_T1);
+	else
+		ld_guest(e, p->rs, FGL_R_T1);
+	e->cg.tag = FGL_TAG_MASK;
+	sh4_emit_and(&e->cg, FGL_R_MASK, FGL_R_T1);
+	e->cg.tag = tag0;
+	e->base_reg = p->rs;
+	return FGL_R_T1;
+}
+
+/* Can an access of this size reach `d` with no index register?  For a byte or
+ * a word that form moves r0 and nothing else. */
+static int disp_fits(int sub, int32_t d)
+{
+	switch (sub) {
+	case MEM_B:
+	case MEM_BU:
+		return d >= 0 && d <= 15;
+	case MEM_H:
+	case MEM_HU:
+		return d >= 0 && d <= 30 && !(d & 1);
+	default:
+		return d >= 0 && d <= 60 && !(d & 3);
+	}
+}
+
+/* rd = mem[base + d], extended.  May use r0. */
+static void emit_load_at(fgl_emitter *e, int sub, int base, int32_t d, int rd)
+{
+	int byte = sub == MEM_B || sub == MEM_BU;
+	int word = sub == MEM_H || sub == MEM_HU;
+	int zext = sub == MEM_BU || sub == MEM_HU;
+	int got = rd;
+
+	if (d == 0) {
+		if (byte)
+			sh4_emit_mov_b_load(&e->cg, base, rd);
+		else if (word)
+			sh4_emit_mov_w_load(&e->cg, base, rd);
+		else
+			sh4_emit_mov_l_load(&e->cg, base, rd);
+	} else if (disp_fits(sub, d) && !byte && !word) {
+		sh4_emit_mov_l_load_disp(&e->cg, base, rd, d >> 2);
+	} else if (disp_fits(sub, d) && (zext || rd == FGL_R_XFER)) {
+		/* Lands in r0; the extension is the move out of it. */
+		got = FGL_R_XFER;
+		if (byte)
+			sh4_emit_mov_b_load_disp_r0(&e->cg, base, d);
+		else
+			sh4_emit_mov_w_load_disp_r0(&e->cg, base, d >> 1);
+	} else {
+		emit_const(e, (uint32_t)d, FGL_R_XFER);
+		if (byte)
+			sh4_emit_mov_b_load_r0(&e->cg, base, rd);
+		else if (word)
+			sh4_emit_mov_w_load_r0(&e->cg, base, rd);
+		else
+			sh4_emit_mov_l_load_r0(&e->cg, base, rd);
+	}
+
+	if (sub == MEM_BU)
+		sh4_emit_extu_b(&e->cg, got, rd);
+	else if (sub == MEM_HU)
+		sh4_emit_extu_w(&e->cg, got, rd);
+}
+
+/* mem[base + d] = rt.  A value in r0 needs a `d` that disp_fits; any other
+ * may cost r0. */
+static void emit_store_at(fgl_emitter *e, int sub, int base, int32_t d, int rt)
+{
+	int byte = sub == MEM_B || sub == MEM_BU;
+	int word = sub == MEM_H || sub == MEM_HU;
+
+	if (d == 0) {
+		if (byte)
+			sh4_emit_mov_b_store(&e->cg, rt, base);
+		else if (word)
+			sh4_emit_mov_w_store(&e->cg, rt, base);
+		else
+			sh4_emit_mov_l_store(&e->cg, rt, base);
+	} else if (disp_fits(sub, d) && !byte && !word) {
+		sh4_emit_mov_l_store_disp(&e->cg, rt, base, d >> 2);
+	} else if (rt == FGL_R_XFER) {
+		if (byte)
+			sh4_emit_mov_b_store_disp_r0(&e->cg, base, d);
+		else
+			sh4_emit_mov_w_store_disp_r0(&e->cg, base, d >> 1);
+	} else {
+		emit_const(e, (uint32_t)d, FGL_R_XFER);
+		if (byte)
+			sh4_emit_mov_b_store_r0(&e->cg, rt, base);
+		else if (word)
+			sh4_emit_mov_w_store_r0(&e->cg, rt, base);
+		else
+			sh4_emit_mov_l_store_r0(&e->cg, rt, base);
+	}
+}
+
+/* The whole address in r1, for a store that needs it there: one that has to
+ * invalidate, or one whose value and displacement both want r0.  Still saves
+ * the mask when the base is already in r1, and gives the base up. */
+static void emit_addr_t1(fgl_emitter *e, const ir_node *p, int32_t d)
+{
+	ir_node q = *p;
+
+	if (FGL_SHARED_BASE && p->rs && e->base_reg == p->rs &&
+	    !(p->hint & FGL_H_NO_MASK) && !e->cg.overflow && base_live(e)) {
+		if (d >= -128 && d <= 127) {
+			if (d)
+				sh4_emit_add_imm(&e->cg, (int)d, FGL_R_T1);
+		} else {
+			emit_const(e, (uint32_t)d, FGL_R_XFER);
+			sh4_emit_add_reg(&e->cg, FGL_R_XFER, FGL_R_T1);
+		}
+		e->base_reg = 0;
+		return;
+	}
+	q.imm = (uint32_t)d;
+	emit_addr(e, &q, FGL_R_T1, FGL_R_XFER);
 }
 
 /* SELF-MODIFYING CODE: A STORE INTO RAM MUST UNCOMPILE WHAT IT WROTE OVER.
@@ -3410,6 +3598,16 @@ static void emit_node(fgl_emitter *e, const ir_node *p)
 		 * state block's temp word, writing no guest register -- the
 		 * IR_TEMP_GET after the shadow instruction does that. See
 		 * `ir.h`. */
+		if (FGL_SHARED_BASE && p->rs && p->sub <= MEM_W) {
+			rd = p->hd >= 0 ? p->hd : FGL_R_XFER;
+			rs = emit_base(e, p);
+			emit_load_at(e, p->sub, rs, (int32_t)p->imm, rd);
+			if (p->defer)
+				sh4_emit_mov_l_store_gbr(&e->cg, FGL_AT_TEMP_REG);
+			else if (p->hd < 0)
+				st_guest(e, p->rd, rd);
+			break;
+		}
 		emit_addr(e, p, FGL_R_XFER, FGL_R_T1);
 		rd = p->hd >= 0 ? p->hd : FGL_R_T1;
 		switch (p->sub) {
@@ -3461,7 +3659,15 @@ static void emit_node(fgl_emitter *e, const ir_node *p)
 		 * that r0 is still free to carry a value out of the state
 		 * block. Doing it in the other order costs a scratch register
 		 * on every store whose value is not in a register. */
-		emit_addr(e, p, FGL_R_T1, FGL_R_XFER);
+		if (FGL_SHARED_BASE && p->rs && p->sub <= MEM_W &&
+		    !(e->tgt && e->tgt->wild) && !ir_store_invalidates(p) &&
+		    (p->ht >= 0 || disp_fits(p->sub, (int32_t)p->imm))) {
+			rs = emit_base(e, p);
+			rt = operand(e, p->ht, p->rt, FGL_R_XFER);
+			emit_store_at(e, p->sub, rs, (int32_t)p->imm, rt);
+			break;
+		}
+		emit_addr_t1(e, p, (int32_t)p->imm);
 
 		/* DEBUG: catch a store whose address is outside guest RAM and
 		 * outside the scratchpad -- a wild store -- at the moment it
@@ -3764,8 +3970,13 @@ static void emit_node(fgl_emitter *e, const ir_node *p)
 		 * No narrowing, deliberately: the reference stores the full
 		 * word (r3000a.h:518), and matching it is what the oracle
 		 * compares against.  See NOTES. */
-		emit_cop2_addr(e, p, FGL_R_XFER, FGL_R_T1);
-		sh4_emit_mov_l_load(&e->cg, FGL_R_XFER, FGL_R_XFER);
+		if (FGL_SHARED_BASE && p->rs) {
+			rs = emit_base(e, p);
+			emit_load_at(e, MEM_W, rs, (int32_t)p->imm2, FGL_R_XFER);
+		} else {
+			emit_cop2_addr(e, p, FGL_R_XFER, FGL_R_T1);
+			sh4_emit_mov_l_load(&e->cg, FGL_R_XFER, FGL_R_XFER);
+		}
 		sh4_emit_mov_l_store_gbr(&e->cg, (int)p->imm);
 		break;
 
@@ -3773,7 +3984,13 @@ static void emit_node(fgl_emitter *e, const ir_node *p)
 		/* Address in r1 first, as in IR_STORE: r0 has to stay free
 		 * to carry the coprocessor register out of the state block,
 		 * and there is no other register that can. */
-		emit_cop2_addr(e, p, FGL_R_T1, FGL_R_XFER);
+		rd = FGL_SHARED_BASE && p->rs &&
+		     disp_fits(MEM_W, (int32_t)p->imm2);
+		rs = FGL_R_T1;
+		if (rd)
+			rs = emit_base(e, p);
+		else
+			emit_addr_t1(e, p, (int32_t)p->imm2);
 		sh4_emit_mov_l_load_gbr(&e->cg, (int)p->imm);
 		/* Narrowed on the way out, exactly as IR_MFC2 narrows it: a
 		 * store of a coprocessor register is a read of it.  See
@@ -3782,7 +3999,8 @@ static void emit_node(fgl_emitter *e, const ir_node *p)
 			sh4_emit_exts_w(&e->cg, FGL_R_XFER, FGL_R_XFER);
 		else if (p->sub == CP2_ZX)
 			sh4_emit_extu_w(&e->cg, FGL_R_XFER, FGL_R_XFER);
-		sh4_emit_mov_l_store(&e->cg, FGL_R_XFER, FGL_R_T1);
+		emit_store_at(e, MEM_W, rs, rd ? (int32_t)p->imm2 : 0,
+			      FGL_R_XFER);
 		break;
 
 	case IR_MULDIV:
@@ -3952,6 +4170,7 @@ uint32_t fgl_emit(fgl_emitter *e, const ir_node *ir, int n, const ir_alloc *a,
 	e->charged = 0;
 	e->cond_saved = 0;
 	e->may_exit = 0;
+	e->base_reg = 0;
 	e->local_last = 0;
 	region_define(e, e->charge_pc);
 
@@ -4030,6 +4249,11 @@ uint32_t fgl_emit(fgl_emitter *e, const ir_node *ir, int n, const ir_alloc *a,
 		e->link_last = FGL_LINK && i == e->xfer_at && ir[i].op == IR_JUMP;
 		e->local_last = e->link_last && region_find(e, ir[i].imm) >= 0;
 		emit_node(e, &ir[i]);
+		/* The guest register the masked base came from is changing;
+		 * MFC2_C and RW write theirs from C. */
+		if (ir[i].rd == e->base_reg || ir[i].op == IR_RW ||
+		    ir[i].op == IR_MFC2_C)
+			e->base_reg = 0;
 
 		/* PARK T ACROSS THE DELAY SLOT (bloom).  The link arm below is
 		 * chosen by the T bit IR_COND's comparison left standing, and
