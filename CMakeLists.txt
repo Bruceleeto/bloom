@@ -323,6 +323,21 @@ target_link_libraries(bloom PUBLIC libpcsxcore gpu spu tsunami
 target_link_options(bloom PRIVATE
 	-Wl,--section-ordering-file=${CMAKE_CURRENT_SOURCE_DIR}/src/hot_text.ld)
 
+# sh4zam's copy in place of the C library's, for KOS and the other libraries too.
+# memcpy() also goes to the memmove() one, which is as fast and allows overlaps.
+find_library(SH4ZAM_LIBRARIES sh4zam REQUIRED)
+# Its LTO half does not compile with our flags (out of registers): link its machine code.
+set(SH4ZAM_NOLTO ${CMAKE_CURRENT_BINARY_DIR}/libsh4zam-nolto.a)
+add_custom_command(OUTPUT ${SH4ZAM_NOLTO}
+	COMMAND ${CMAKE_OBJCOPY} -R ".gnu.lto_*" -R ".gnu.debuglto_*" -N ___gnu_lto_slim
+		${SH4ZAM_LIBRARIES} ${SH4ZAM_NOLTO}
+	DEPENDS ${SH4ZAM_LIBRARIES} VERBATIM)
+add_custom_target(sh4zam_nolto DEPENDS ${SH4ZAM_NOLTO})
+add_dependencies(bloom sh4zam_nolto)
+target_link_libraries(bloom PUBLIC ${SH4ZAM_NOLTO})
+target_link_options(bloom PRIVATE
+	-Wl,--defsym=_memcpy=_shz_memmove,--defsym=_memmove=_shz_memmove)
+
 option(WITH_SH4_SNAPSHOT "SH4-timing lab snapshot at a fixed frame, then stop rendering and exit" OFF)
 set(WITH_SH4_SNAPSHOT_FRAME 600 CACHE STRING "PS1 frame (vout flip) at which the SH4-timing snapshot is taken")
 if (WITH_SH4_SNAPSHOT)
