@@ -19,7 +19,12 @@
  * and substitutes the bound.  Constant pools follow each vertex's stubs:
  * `mov.w @(disp,PC)` reaches 510 bytes. */
 
-	.text
+	/* Placed by hot_text.ld at a fixed offset in the 8 KiB instruction cache,
+	 * so that a change elsewhere in Bloom doesn't move it onto the lines of
+	 * something else that is hot. */
+	.section .text.gtehot, "ax"
+	.balign	8192
+	.space	0x6e0
 	.little
 
 /* One vertex.  voff: offset from r4; szoff: SZ slot from r6; sxyoff: SXY

@@ -114,7 +114,9 @@ static void matrix_save(void);
 static void matrix_restore(void);
 static void tex_col_lut_init(void);
 
-
+/* The small functions the polygon path calls all the time: hot_text.ld puts them
+ * between the list walk and fast_tex.S, all within one I-cache size. */
+#define __gpuhot __attribute__((section(".text.gpuhot")))
 
 #ifndef FAST_TEX
 #define FAST_TEX 1
@@ -368,7 +370,19 @@ struct pvr_renderer {
 static void process_poly(struct poly *poly, bool scissor);
 static void poly_enqueue(pvr_list_t list, const struct poly *poly);
 
-static struct pvr_renderer pvr;
+/* WHERE THE HOT DATA IS.  The data cache is 16 KiB and direct-mapped: two things
+ * used for every polygon that are a multiple of 16 KiB apart throw each other out
+ * every time, and any change to Bloom can move them there.  So the renderer's hot
+ * variables have a fixed place: hot_text.ld puts HOT_DATA(1) to HOT_DATA(4) in that
+ * order, from a 16 KiB boundary, and the lines they end up on (0x400-0xfff and from
+ * 0x2800) aren't the busy ones of pvr, which starts on such a boundary too, or of
+ * the stack, which is at the end of one. */
+#define HOT_DATA(n)	__attribute__((section(".data.gpuhot" #n)))
+
+static uint8_t hot_pad1[0x400] HOT_DATA(1) __attribute__((used, aligned(16384)));
+static uint8_t hot_pad3[0x1800] HOT_DATA(3) __attribute__((used, aligned(32)));
+
+static struct pvr_renderer pvr __attribute__((aligned(16384)));
 
 alignas(32) static matrix_t matrix_bak;
 
@@ -827,8 +841,9 @@ struct cb_entry {
  * go to the OP list. It is the sign bit because fast_tex.S tests it. */
 #define CB_HAS_TR 0x8000
 #define CB_CACHE_SIZE 256	/* fast_tex.S masks the hash with extu.b */
-static struct cb_entry cb_cache[CB_CACHE_SIZE];
-static uint16_t cb_epoch = 1;
+static struct cb_entry cb_cache[CB_CACHE_SIZE] HOT_DATA(2) __attribute__((aligned(32)));
+_Static_assert(sizeof(cb_cache) == 0x1000 - 0x400, "hot_pad1, hot_pad3");
+static uint16_t cb_epoch HOT_DATA(4) = 1;
 
 /* fast_tex.S: what the last 4bpp polygon found, and the window that vertices are
  * tested against. Offsets are used there. */
@@ -839,7 +854,7 @@ struct ft_quick {
 	uint32_t codebook_offt;		/* bit 31: CB_HAS_TR */
 	uint32_t voffset;
 };
-struct ft_quick ft_quick __attribute__((used, aligned(32))) = { .key = ~0u };
+struct ft_quick ft_quick HOT_DATA(4) __attribute__((used, aligned(32))) = { .key = ~0u };
 
 /* When a texture page, or a codebook, may no longer be what it was */
 static inline void ft_quick_forget(void)
@@ -907,6 +922,7 @@ find_texture_codebook(struct texture_page *page, uint16_t clut, bool *opaque)
 	return codebook;
 }
 
+__gpuhot
 static unsigned int
 find_texture_codebook_slow(struct texture_page *page, uint16_t clut)
 {
@@ -1706,7 +1722,7 @@ poly_get_texture_page(const struct poly *poly)
 	return page;
 }
 
-static pvr_poly_hdr_t poly_textured = {
+static pvr_poly_hdr_t poly_textured HOT_DATA(4) = {
 	.m0 = {
 		.hdr_type = PVR_HDR_POLY,
 		.list_type = PVR_LIST_TR_POLY,
@@ -3232,10 +3248,10 @@ fast_poly_t(const uint32_t *buf, const uint32_t cmd)
 /* Textured colour table: tex_col_lut[x] = get_tex_vertex_color() of one
  * channel (the function never carries between bytes), so a vertex colour is
  * three table loads instead of a byteswap and the doubling arithmetic. */
-static uint8_t tex_col_lut[256];
+static uint8_t tex_col_lut[256] HOT_DATA(4);
 
 /* Bright polys use their colours as they are */
-static uint8_t bright_col_lut[256];
+static uint8_t bright_col_lut[256] HOT_DATA(4);
 
 /* fast_tex_asm() found something missing that is quick to put right. Do that and
  * let it start over, rather than drawing the whole polygon in C. Nothing was
@@ -3262,7 +3278,7 @@ struct ft_ctx {
 	struct texture_page *page4[32];	/*  44 */
 	struct texture_page *page8[32];	/* 172 */
 };
-struct ft_ctx ft_ctx __attribute__((used, aligned(32)));
+struct ft_ctx ft_ctx HOT_DATA(4) __attribute__((used, aligned(32)));
 bool fast_tex_asm(const uint32_t *buf, uint32_t cmd);
 bool fast_tex_c(const uint32_t *buf, const uint32_t cmd) __attribute__((used));
 
@@ -3360,7 +3376,7 @@ sq_vertex(uint32_t sq, uint32_t argb, float x, float y, float u, float v)
 		: "r"(argb), "f"(v), "f"(u), "f"(y), "f"(x));
 }
 
-__noinline
+__gpuhot __noinline
 static void fast_tex_hdr(uint16_t flags, pvr_ptr_t tex, unsigned int bpp)
 {
 	pvr_poly_hdr_t *sq_hdr;
@@ -3385,7 +3401,7 @@ static void fast_tex_hdr(uint16_t flags, pvr_ptr_t tex, unsigned int bpp)
 }
 
 /* codebook cache miss; the texture blocks are loaded */
-__noinline
+__gpuhot __noinline
 bool fast_tex_fix_cb(const uint32_t *buf, uint32_t cmd, struct texture_page *page,
 		     uint32_t clut)
 {
@@ -3535,7 +3551,7 @@ static inline void ta_vertex_copy(uint32_t *dst, const uint32_t *src, uint32_t z
  * additive pass goes, already complete, and the base pass is still to be sent. */
 void fast_tex_bright_out(struct pt_line *vert, uint32_t info, pvr_ptr_t tex,
 			 uint32_t z) __attribute__((used));
-__noinline
+__gpuhot __noinline
 void fast_tex_bright_out(struct pt_line *vert, uint32_t info, pvr_ptr_t tex,
 			 uint32_t z)
 {
@@ -3764,15 +3780,15 @@ out_bright:
 /* One specialisation per flag combination (multicolor 0x10, 4 vertices 0x08,
  * textured 0x04, raw 0x01; semi-transparent 0x02 never takes the fast path):
  * with the flags constant GCC keeps the whole polygon in registers. */
-#define FAST_POLY_V(f) \
-	__noinline static bool fast_poly_##f(const uint32_t *buf) \
+#define FAST_POLY_V(f, ...) \
+	__VA_ARGS__ __noinline static bool fast_poly_##f(const uint32_t *buf) \
 	{ return fast_poly_t(buf, 0x20 | (f)); }
-FAST_POLY_V(0x00) FAST_POLY_V(0x01) FAST_POLY_V(0x04) FAST_POLY_V(0x05)
-FAST_POLY_V(0x08) FAST_POLY_V(0x09) FAST_POLY_V(0x0c) FAST_POLY_V(0x0d)
+FAST_POLY_V(0x00) FAST_POLY_V(0x01, __gpuhot) FAST_POLY_V(0x04) FAST_POLY_V(0x05)
+FAST_POLY_V(0x08) FAST_POLY_V(0x09, __gpuhot) FAST_POLY_V(0x0c) FAST_POLY_V(0x0d)
 FAST_POLY_V(0x10) FAST_POLY_V(0x11) FAST_POLY_V(0x14) FAST_POLY_V(0x15)
 FAST_POLY_V(0x18) FAST_POLY_V(0x19) FAST_POLY_V(0x1c) FAST_POLY_V(0x1d)
 
-__noinline
+__gpuhot __noinline
 static bool fast_poly_c(const uint32_t *buf, uint32_t cmd)
 {
 	switch (cmd & 0x1f) {
@@ -3806,7 +3822,7 @@ static inline bool fast_poly(const uint32_t *buf, uint32_t cmd)
 
 /* A textured, opaque rectangle is a quad with one colour: hand it to the fast path
  * as the GP0 2c/2d packet that draws the same thing. */
-__noinline
+__gpuhot __noinline
 static bool fast_sprite(const uint32_t *buf, uint32_t cmd)
 {
 	uint32_t q[9], uv, page;
@@ -4411,7 +4427,7 @@ static const uint16_t poly_gput[8] = {
 	[4] = gput_poly_base_g(), [5] = gput_poly_base_gt(),
 };
 
-__attribute__((section(".text.gpuchain")))
+__attribute__((section(".text.gpucold")))
 int do_cmd_list(uint32_t *list, int list_len,
 		int *cycles_sum_out, int *cycles_last, int *last_cmd)
 {

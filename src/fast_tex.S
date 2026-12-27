@@ -121,7 +121,8 @@
 	or	r0, r7
 	.endm
 
-	.text
+	! Placed by hot_text.ld, away from the I-cache lines of the rest of the polygon path.
+	.section .text.fasttex, "ax"
 	.align	2
 .Lbail0_a:
 	mov.l	.Lcfn_a, r0
