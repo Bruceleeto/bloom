@@ -2788,7 +2788,7 @@ gl_zeros:
 	mov.l	r0, @(32 + 4 * \n, r6)
 .endm
 
-gl_mac123f:
+gl_mac123f_slow:
 	mov.w	@r5, r9
 	add	r1, r5
 	mov.w	@r5, r10
@@ -2797,6 +2797,75 @@ gl_mac123f:
 	MACROW 1
 	MACROW 2
 	MACROW 3
+	rts
+	 nop
+
+/* One row without the overflow tests: MACn = t + (m . v >> 12). */
+.macro MACROW_FAST n
+	clrmac
+	mac.w	@r5+, @r7+
+	mac.w	@r5+, @r7+
+	mac.w	@r5+, @r7+
+	mov.l	@r11+, r13
+	add	#-6, r5
+	sts	macl, r0
+	sts	mach, r1
+	shld	r14, r0
+	shld	r12, r1
+	or	r1, r0
+	add	r13, r0
+	mov.l	r0, @(32 + 4 * \n, r6)
+.endm
+
+/* Three products move a sum by less than 2^32, 2^20 once shifted: with every t
+ * inside +-2^30 no 44-bit overflow can happen, so one test of the three t's
+ * stands for the nine per-addend ones and mac.w does the sums.  Anything else,
+ * and shift 0, takes the long way. */
+gl_mac123f:
+	tst	r14, r14
+	bt	9f
+	mov.l	@r11+, r0
+	mov.l	@r11+, r9
+	mov	r0, r12
+	mov.l	@r11, r10
+	add	r12, r12
+	xor	r0, r12			/* bit 31: bits 31 and 30 of t differ */
+	mov	r9, r13
+	add	r13, r13
+	xor	r9, r13
+	or	r13, r12
+	mov	r10, r13
+	add	r13, r13
+	xor	r10, r13
+	or	r13, r12
+	cmp/pz	r12
+	bt/s	8f
+	 add	#-8, r11
+9:	bra	gl_mac123f_slow
+	 nop
+8:
+	mov	r1, r0
+	clrs
+	cmp/eq	#2, r0
+	bt/s	1f
+	 mov	#20, r12
+	/* IR1..3 lie four bytes apart: pack them for mac.w */
+	add	#-8, r15
+	mov.w	@(0, r5), r0
+	mov.w	r0, @(0, r15)
+	mov.w	@(4, r5), r0
+	mov.w	r0, @(2, r15)
+	mov.w	@(8, r5), r0
+	mov.w	r0, @(4, r15)
+	mov	r15, r5
+	MACROW_FAST 1
+	MACROW_FAST 2
+	MACROW_FAST 3
+	rts
+	 add	#8, r15
+1:	MACROW_FAST 1
+	MACROW_FAST 2
+	MACROW_FAST 3
 	rts
 	 nop
 
@@ -2974,8 +3043,9 @@ gl_rc1_c:
 
 	LIGHT_LEAF   _gte_ncs_leaf,  4		/* 0x400 */
 	LIGHT_LEAF_T _gte_nct_leaf,  4
-	LIGHT_LEAF   _gte_nccs_leaf, 5		/* 0x100 | 0x400 */
-	LIGHT_LEAF_T _gte_ncct_leaf, 5
+	LIGHT_LEAF   _gte_nccs_leaf_gen, 5	/* 0x100 | 0x400 */
+	LIGHT_LEAF_T _gte_ncct_leaf_gen, 5
+
 	LIGHT_LEAF   _gte_ncds_leaf, 6		/* 0x200 | 0x400 */
 	LIGHT_LEAF_T _gte_ncdt_leaf, 6
 	COLOUR_LEAF  _gte_cc_leaf_old,   5
@@ -3760,6 +3830,205 @@ _gte_mvmva_leaf:
 .Lmvf2:	.long	0x80800000
 .Lmvf3:	.long	0x00400000
 	.size	_gte_mvmva_leaf, . - _gte_mvmva_leaf
+
+/* NCCS and NCCT as games issue them (sf = 1, lm = 1): both matrix products by
+ * mac.w, nothing kept in memory between the stages.  Same results and flags as
+ * the general code above, which still takes the other sf/lm forms and any
+ * background colour beyond +-2^30, where the 44-bit overflow flags could be
+ * needed (see gl_mac123f).
+ *   r2 = RGB out   r3 = flags     r5 = vertex     r6 = background colour
+ *   r7 = matrix    r8 = vertices  r9 = colour     r10 = 0x7fff
+ *   r11 = RGBC     r12 = 20       r13 = IR1..3    r14 = -12  */
+.macro NCC_SUM vec			/* r0 = row . vec >> 12 */
+	clrmac
+	mac.w	@\vec+, @r7+
+	mac.w	@\vec+, @r7+
+	mac.w	@\vec+, @r7+
+	add	#-6, \vec
+	sts	macl, r0
+	sts	mach, r1
+	shld	r14, r0
+	shld	r12, r1
+	or	r1, r0
+.endm
+.macro NCC_LIMB n			/* r0 to 0..0x7fff, flag bit 25 - n */
+	cmp/hi	r10, r0
+	bf	2f
+	cmp/pz	r0
+	bt/s	1f
+	 mov	r10, r0
+	mov	#0, r0
+1:	mov	#0x40, r1
+	shll16	r1
+	.if \n == 1
+	shll2	r1
+	.elseif \n == 2
+	shll	r1
+	.endif
+	or	r1, r3
+2:
+.endm
+.macro NCC_LIGHT n
+	NCC_SUM	r5
+	NCC_LIMB \n
+	mov.w	r0, @(2 * (\n - 1), r15)
+.endm
+.macro NCC_COLOUR n
+	NCC_SUM	r13
+	mov.l	@r6+, r1
+	add	r1, r0
+	NCC_LIMB \n
+	extu.b	r11, r1
+	shlr8	r11
+	mulu.w	r1, r0
+	sts	macl, r0
+	shlr8	r0			/* 0..0x7f7f: MACn, and IRn unclamped */
+	mov.l	r0, @(360 + 4 * \n, gbr)
+	mov.w	r0, @(296 + 4 * \n, gbr)
+	shlr2	r0
+	shlr2	r0
+	mov	#-1, r1
+	extu.b	r1, r1
+	cmp/hi	r1, r0
+	bf	3f
+	mov	r1, r0
+	mov	#(0x40 >> \n), r1		/* flag bit 22 - n */
+	shll16	r1
+	or	r1, r3
+3:
+	.if \n == 1
+	mov	r0, r9
+	.elseif \n == 2
+	shll8	r0
+	or	r0, r9
+	.else
+	shll16	r0
+	or	r0, r9
+	.endif
+.endm
+.macro NCC_BK_TEST off
+	mov.l	@(\off, gbr), r0
+	mov	r0, r4
+	add	r4, r4
+	xor	r0, r4
+	or	r4, r5
+.endm
+.macro NCC_LEAF name, count, general
+	.balign	4
+	.global	\name
+	.type	\name, @function
+\name:
+	mov.l	71f, r0
+	mov	r1, r2
+	and	r0, r2
+	cmp/eq	r0, r2
+	bf	70f
+	mov	#0, r5
+	NCC_BK_TEST 444
+	NCC_BK_TEST 448
+	NCC_BK_TEST 452
+	cmp/pz	r5
+	bt/s	72f
+	 mov	#\count, r5
+70:	mov.l	73f, r0
+	jmp	@r0
+	 nop
+	.align	2
+71:	.long	0x00080400
+73:	.long	\general
+72:
+	.if \count == 1
+	mov.l	@(348, gbr), r0		/* RGB0 = RGB1, RGB1 = RGB2 */
+	mov.l	r0, @(344, gbr)
+	mov.l	@(352, gbr), r0
+	bra	gl_ncc
+	 mov.l	r0, @(348, gbr)
+	.else
+	bra	gl_ncc
+	 nop
+	.endif
+	.size	\name, . - \name
+.endm
+
+	NCC_LEAF _gte_nccs_leaf, 1, _gte_nccs_leaf_gen
+	NCC_LEAF _gte_ncct_leaf, 3, _gte_ncct_leaf_gen
+
+	.balign	32
+gl_ncc:
+	mov.l	r7, @-r15
+	mov.l	r8, @-r15
+	mov.l	r9, @-r15
+	mov.l	r10, @-r15
+	mov.l	r11, @-r15
+	mov.l	r12, @-r15
+	mov.l	r13, @-r15
+	mov.l	r14, @-r15
+	add	#-8, r15		/* IR1..3 of the light stage */
+	clrs
+	mov	r5, r8
+	stc	gbr, r5
+	mov	#66, r0
+	shll2	r0
+	add	r0, r5			/* V0, the start of the file */
+	mov	r5, r7
+	add	#80, r7
+	mov	r7, r2
+	add	#80, r7			/* the light matrix @160 */
+	mov	r7, r6
+	add	#20, r6			/* the background colour @180 */
+	mov	r8, r0
+	cmp/eq	#1, r0
+	bf	1f
+	add	#8, r2			/* NCCS: RGB2 */
+1:	mov	#0, r3
+	mov	#-1, r10
+	shlr16	r10
+	shlr	r10
+	mov	#20, r12
+	mov	#-12, r14
+	mov	r15, r13
+10:	NCC_LIGHT 1
+	NCC_LIGHT 2
+	NCC_LIGHT 3
+	mov.l	@(288, gbr), r0
+	add	#14, r7			/* the colour matrix @192 */
+	mov	r0, r11
+	NCC_COLOUR 1
+	NCC_COLOUR 2
+	NCC_COLOUR 3
+	shll16	r11
+	shll8	r11			/* CODE */
+	or	r11, r9
+	mov.l	r9, @r2
+	add	#4, r2
+	add	#8, r5
+	add	#-12, r6
+	dt	r8
+	bt/s	11f
+	 add	#-50, r7
+	bra	10b
+	 nop
+11:	mov.l	98f, r0
+	tst	r0, r3
+	bt	99f
+	mov	#1, r0
+	rotr	r0
+	or	r0, r3			/* the master bit */
+99:	mov	r3, r0
+	mov.l	r0, @(516, gbr)		/* FLAG */
+	add	#8, r15
+	mov.l	@r15+, r14
+	mov.l	@r15+, r13
+	mov.l	@r15+, r12
+	mov.l	@r15+, r11
+	mov.l	@r15+, r10
+	mov.l	@r15+, r9
+	mov.l	@r15+, r8
+	mov.l	@r15+, r7
+	rts
+	 stc	gbr, r3			/* the guest-file base, see pins.h */
+	.align	2
+98:	.long	0x7f87e000
 
 /* C-callable: gte_leaf_call(file, leaf, op) -- bloom's self-test. */
 	.balign	4
