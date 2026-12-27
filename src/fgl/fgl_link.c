@@ -436,6 +436,9 @@ static u32 fgl_link_resolve_inner(struct lightrec_state *state, u32 target,
 
 	fgl_link_calls++;
 
+	/* A direct link goes to the block, not to the door in front of it. */
+	slot = fgl_idle_door_block(state, target, slot);
+
 	if (!slot) {
 		fgl_link_uncompiled++;
 		return 0;

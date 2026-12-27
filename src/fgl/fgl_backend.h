@@ -63,6 +63,10 @@ void fgl_dispatch_loop(void);
 void fgl_link_stub(void);
 void fgl_dispatch_compile(void);
 void fgl_dispatch_memset(void);
+void fgl_dispatch_idle(void);
+
+/* The block behind the door that a table slot may hold (else the slot itself). */
+void *fgl_idle_door_block(struct lightrec_state *state, u32 pc, void *slot);
 void fgl_dispatch_interpreter(void);
 void fgl_dispatch_ds_check(void);
 

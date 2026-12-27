@@ -371,6 +371,38 @@ _fgl_dispatch_memset:
 	bra	_fgl_dispatch_loop
 	 mov	r0, r2
 
+/* A loop that only waits (idle_run.c), entered through the block table: C has put
+ * this address in its slot.  Entry: r2 = the PC.  fgl_idle_door(state, budget)
+ * does all the passes that fit in the budget and returns their instruction count,
+ * which r14 pays like any others: no cycle sync.  Then the block itself runs. */
+	.globl	_fgl_dispatch_idle
+_fgl_dispatch_idle:
+	mov	r2, r0
+	mov.l	r0, @(FGL_AT_CURR_PC * 4, gbr)
+	PIN_PUBLISH
+
+	stc	gbr, r4				/* arg0: the state */
+	mov.l	.Lidledoor, r0
+	jsr	@r0
+	 mov	r14, r5				/* arg1: the budget */
+	sub	r0, r14
+
+#if FGL_GBASE
+	stc	gbr, r3
+#endif
+	PIN_LOAD
+
+	mov.l	@(FGL_AT_CURR_PC * 4, gbr), r0
+	mov	r0, r2
+	mov.l	.Lidleentry, r1
+	mov.l	@r1, r1
+	jmp	@r1
+	 nop
+
+	.align	2
+.Lidledoor:	.long	_fgl_idle_door
+.Lidleentry:	.long	_fgl_idle_entry
+
 /* interpreter_func: a branch this compiler will not touch.
  * Entry: r2 = the branch's guest PC, r1 = struct block *.
  * lightrec_emulate_block(state, block, pc) returns the PC it stopped at and

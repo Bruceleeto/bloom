@@ -239,6 +239,9 @@ static void lightrec_tansition_to_pcsx(struct lightrec_state *state)
 volatile int fgl_service_inline = 1;
 
 u32 fgl_meter_cycles(const struct lightrec_state *state, s32 delta);
+u32 fgl_idle_run(u32 pc, u32 *gpr, uint8_t *ram, u32 budget, u32 *jr); /* fgl/idle_run.h */
+void fgl_idle_door_install(struct lightrec_state *state, u32 pc);
+int fgl_idle_door_covers(struct lightrec_state *state, u32 pc);
 
 s32 fgl_service_events(struct lightrec_state *state, s32 delta)
 {
@@ -288,6 +291,24 @@ s32 fgl_service_events(struct lightrec_state *state, s32 delta)
 	}
 
 	lightrec_set_target_cycle_count(state, (u32)cycles_pcsx * 1024);
+
+	/* If the game is only waiting for an interrupt, move on to the end of the
+	 * slice (unless the cache is isolated: stores don't reach RAM then). */
+	if (!(regs->cp0[12] & 0x10000) && !fgl_idle_door_covers(state, psxRegs.pc)) {
+		u32 now = lightrec_current_cycle_count(state);
+		u32 op_cycles = fgl_meter_cycles(state, 1);
+		u32 left = (u32)cycles_pcsx * 1024;
+		u32 ops = left > now ? (left - now + op_cycles - 1) / op_cycles : 0;
+		u32 jr;
+
+		ops = fgl_idle_run(psxRegs.pc, regs->gpr, (uint8_t *)psxM, ops, &jr);
+		if (jr)
+			fgl_idle_door_install(state, jr);
+		if (ops) {
+			lightrec_reset_cycle_count(state, now + ops * op_cycles);
+			lightrec_set_target_cycle_count(state, left);
+		}
+	}
 	return 1;
 }
 #endif /* LIGHTREC_WITH_FGL */

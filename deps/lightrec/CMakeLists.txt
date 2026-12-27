@@ -200,6 +200,7 @@ if (WITH_FGL)
 		${FGL_DIR}/fgl_link.c
 		${FGL_DIR}/fgl_targets.c
 		${FGL_DIR}/gte_fpu.c
+		${FGL_DIR}/idle_run.c
 	)
 	if (CMAKE_SYSTEM_PROCESSOR MATCHES "SH4|sh4" OR KOS_BASE)
 		# The dispatcher, the C shim and the RTPS/RTPT leaf: hand-written

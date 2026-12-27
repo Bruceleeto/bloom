@@ -17,6 +17,7 @@
 #include "memmanager.h"
 #include "fgl_backend.h"
 #include "front.h"
+#include "idle_run.h"
 
 /* ----------------------------------------------------------------------
  * The backend's words in struct lightrec_state
@@ -260,6 +261,133 @@ static void fgl_fill_cycle_table(struct lightrec_state *state)
 	for (i = 0; i < FGL_CYCLE_ENTRIES; i++)
 		w->cycle_table[i] = i * state->cycles_per_op;
 }
+
+/* Loops that only wait, and are entered through the block table (after a "jr").
+ * Their slot holds fgl_dispatch_idle, which comes to fgl_idle_door() and then goes
+ * on to the block. Whatever clears or rewrites the slot also removes the door. */
+#ifdef __sh__
+static struct idle_door {
+	u32 offt;		/* lut_offset() of the loop */
+	u32 misses;		/* times in a row that it didn't wait */
+	void *block;		/* NULL: free */
+	struct idle_loop loop;
+} idle_doors[4];
+
+void *fgl_idle_entry;		/* where fgl_dispatch_idle goes next */
+
+void fgl_idle_door_install(struct lightrec_state *state, u32 pc)
+{
+	u32 offt = lut_offset(pc);
+	void *slot = lut_read(state, offt);
+	unsigned int i;
+
+	if (!slot || slot == (void *)fgl_dispatch_idle
+	    || slot == (void *)state->memset_func
+	    || slot == (void *)state->get_next_block
+	    || slot == (void *)state->interpreter_func
+	    || slot == (void *)state->ds_check_func)
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(idle_doors); i++) {
+		struct idle_door *door = &idle_doors[i];
+
+		if (!door->block || door->offt == offt
+		    || lut_read(state, door->offt) != (void *)fgl_dispatch_idle) {
+			door->offt = offt;
+			door->misses = 1;
+			door->block = slot;
+			door->loop.n = 0;
+			lut_write(state, offt, (void *)fgl_dispatch_idle);
+			return;
+		}
+	}
+}
+
+static struct idle_door *idle_door_find(u32 offt)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(idle_doors); i++)
+		if (idle_doors[i].block && idle_doors[i].offt == offt)
+			return &idle_doors[i];
+	return NULL;
+}
+
+/* Is pc in a loop that has a door? It will get there within a pass. */
+int fgl_idle_door_covers(struct lightrec_state *state, u32 pc)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(idle_doors); i++) {
+		const struct idle_door *door = &idle_doors[i];
+
+		if (door->block && (door->loop.mask[pc >> 7 & 1] >> (pc >> 2 & 31) & 1)
+		    && door->loop.n
+		    && lut_read(state, door->offt) == (void *)fgl_dispatch_idle)
+			return 1;
+	}
+	return 0;
+}
+
+void *fgl_idle_door_block(struct lightrec_state *state, u32 pc, void *slot)
+{
+	struct idle_door *door;
+
+	(void)state;
+	if (slot != (void *)fgl_dispatch_idle)
+		return slot;
+	door = idle_door_find(lut_offset(pc));
+	return door ? door->block : NULL;
+}
+
+/* Returns the instructions it did in place of the loop. */
+u32 fgl_idle_door(struct lightrec_state *state, s32 budget)
+{
+	u32 pc = state->curr_pc, offt = lut_offset(pc), jr;
+	s32 ops = 0;
+	struct idle_door *door = idle_door_find(offt);
+	int is_loop;
+
+	if (!door) {
+		/* Can't happen; let the block be looked up again */
+		lut_write(state, offt, NULL);
+		fgl_idle_entry = (void *)fgl_dispatch_compile;
+		return 0;
+	}
+
+	fgl_idle_entry = door->block;
+
+	/* Not with the cache isolated: stores don't reach RAM then */
+	if (budget <= 0 || (state->regs.cp0[12] & 0x10000))
+		return 0;
+
+	ops = door->loop.pc == pc ? fgl_idle_replay(&door->loop, budget) : -1;
+	if (ops < 0) {
+		ops = 0;
+		/* The first time is just the wait being over */
+		if (door->misses++) {
+			ops = fgl_idle_try(pc, state->regs.gpr,
+					   state->maps[PSX_MAP_KERNEL_USER_RAM].address,
+					   budget, &is_loop, &jr, &door->loop);
+			if (is_loop)
+				door->misses = 0;
+		}
+	} else {
+		door->misses = 0;
+	}
+
+	if (!ops && door->misses >= 64) {
+		lut_write(state, offt, door->block);
+		door->block = NULL;
+	}
+	return ops;
+}
+#else
+void *fgl_idle_door_block(struct lightrec_state *state, u32 pc, void *slot)
+{
+	return slot;
+}
+#endif
 
 /* The dispatcher and the service trampoline are hand-written assembly, not
  * generated: fgl's register contract is fixed (fgl.h).  `c_wrappers[]` is
