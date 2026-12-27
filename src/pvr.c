@@ -113,6 +113,8 @@ static void matrix_save(void);
 static void matrix_restore(void);
 static void tex_col_lut_init(void);
 
+
+
 #ifndef FAST_TEX
 #define FAST_TEX 1
 #endif
@@ -216,6 +218,8 @@ struct texture_clut {
 	/* inval counter value up to which the CLUT's own VRAM words are known
 	 * unchanged (see clut_rect_changed()) */
 	uint16_t checked;
+	/* at least one entry was loaded as a transparent pixel */
+	bool has_tr;
 };
 
 struct texture_page_8bpp {
@@ -270,6 +274,7 @@ struct clip_area {
 #define POLY_FB			BIT(6)
 #define POLY_NOCLIP		BIT(7)
 #define POLY_TILECLIP		BIT(8)
+#define POLY_TA_DATA		BIT(9)	/* finished TA data in pt_buf */
 
 struct poly {
 	alignas(32)
@@ -294,10 +299,12 @@ struct pvr_renderer {
 
 	unsigned int zoffset;
 
-	int16_t draw_x1;
-	int16_t draw_y1;
-	int16_t draw_x2;
-	int16_t draw_y2;
+	/* The draw area as the clip checks want it: a side that is also a side
+	 * of the screen is wide open, the screen itself cuts there. */
+	int16_t clip_x1;
+	int16_t clip_y1;
+	int16_t clip_x2;
+	int16_t clip_y2;
 
 	int16_t draw_dx;
 	int16_t draw_dy;
@@ -330,7 +337,16 @@ struct pvr_renderer {
 	pvr_ptr_t reap_list[2][32 * 4];
 	unsigned int reap_bank, to_reap[2];
 
+	/* polybuf is filled from both ends: PT polys from the start, TR polys
+	 * from the end. */
 	unsigned int polybuf_cnt_start;
+	unsigned int polybuf_cnt_end;
+
+	/* pt_buf, in 32-byte units: PT list from the start, the additive passes
+	 * of bright polys (TR list) from the end */
+	unsigned int pt_cnt;
+	unsigned int add_end;
+	pvr_ptr_t pt_old_tex;
 
 	unsigned int nb_clips;
 	struct clip_area clips[64];
@@ -341,6 +357,11 @@ struct pvr_renderer {
 	pvr_ptr_t old_tex;
 
 	pvr_ptr_t fake_tex;
+
+	int16_t draw_x1;
+	int16_t draw_y1;
+	int16_t draw_x2;
+	int16_t draw_y2;
 };
 
 static void process_poly(struct poly *poly, bool scissor);
@@ -351,6 +372,14 @@ static struct pvr_renderer pvr;
 alignas(32) static matrix_t matrix_bak;
 
 static struct poly polybuf[POLY_BUFFER_SIZE / sizeof(struct poly)];
+
+/* Hybrid rendering sends the OP list directly. The fast path's polygons that need
+ * the PT list are transformed right away, stored here as TA data, and copied
+ * to the TA once the other lists are done. */
+#define PT_BUF_CNT (WITH_HYBRID_RENDERING ? 6144 : 0)
+static struct pt_line {
+	alignas(32) uint32_t w[8];
+} pt_buf[PT_BUF_CNT];
 
 static uint32_t cmdbuf[32768] __attribute__((aligned(32)));	/* whole cache lines: cmdbuf_append uses movca.l */
 
@@ -617,9 +646,10 @@ static inline uint16_t *clut_get_ptr(uint16_t clut)
 }
 
 __noinline
-static void load_palette(struct texture_page *page, unsigned int offset,
+static bool load_palette(struct texture_page *page, unsigned int offset,
 			 uint16_t clut, bool bpp4)
 {
+	bool has_tr = false;
 	pvr_ptr_t palette_addr;
 	unsigned int i, nb;
 	uint16_t *palette;
@@ -627,7 +657,7 @@ static void load_palette(struct texture_page *page, unsigned int offset,
 
 	SNAPCNT(7, 1);
 	if (STUB_TEX)
-		return;
+		return false;
 	uint64_t color;
 	uint64_t *sq;
 
@@ -656,8 +686,10 @@ static void load_palette(struct texture_page *page, unsigned int offset,
 
 			if (likely(!(clut & CLUT_IS_MASK)) || !(color & 0x8000))
 				color |= 0x8000;
-			else
+			else {
 				color = 0;
+				has_tr = true;
+			}
 
 			color |= color << 16;
 			color |= color << 32;
@@ -665,6 +697,7 @@ static void load_palette(struct texture_page *page, unsigned int offset,
 			sq[i] = color;
 		} else {
 			sq[i] = 0;
+			has_tr = true;
 		}
 
 		if ((i & 0x3) == 0x3)
@@ -672,6 +705,8 @@ static void load_palette(struct texture_page *page, unsigned int offset,
 	}
 
 	sq_unlock();
+
+	return has_tr;
 }
 
 static inline bool counter_is_older(uint16_t current, uint16_t other)
@@ -785,28 +820,55 @@ struct cb_entry {
 	uint16_t clut;
 	uint16_t gen;
 	uint16_t epoch;
-	uint16_t codebook;
+	uint16_t codebook;	/* | CB_HAS_TR */
 };
+/* Hybrid rendering only: the palette has transparent pixels, so the polygon can't
+ * go to the OP list. It is the sign bit because fast_tex.S tests it. */
+#define CB_HAS_TR 0x8000
 #define CB_CACHE_SIZE 256	/* fast_tex.S masks the hash with extu.b */
 static struct cb_entry cb_cache[CB_CACHE_SIZE];
 static uint16_t cb_epoch = 1;
 
+/* fast_tex.S: what the last 4bpp polygon found, and the window that vertices are
+ * tested against. Offsets are used there. */
+struct ft_quick {
+	int32_t x0, width, y0, height;	/* in packet coordinates */
+	uint32_t key;			/* texpage << 16 | CLUT */
+	struct texture_page *page;
+	uint32_t codebook_offt;		/* bit 31: CB_HAS_TR */
+	uint32_t voffset;
+};
+struct ft_quick ft_quick __attribute__((used, aligned(32))) = { .key = ~0u };
+
+/* When a texture page, or a codebook, may no longer be what it was */
+static inline void ft_quick_forget(void)
+{
+	/* bpp 3: never stored */
+	ft_quick.key = ~0u;
+}
+
 static inline void cb_memo_flush(void)
 {
+	ft_quick_forget();
 	cb_epoch++;
 }
 
 static inline struct cb_entry *cb_slot(const struct texture_page *page, uint16_t clut)
 {
-	return &cb_cache[(clut ^ (clut >> 6) ^ ((uintptr_t)page >> 5)) & (CB_CACHE_SIZE - 1)];
+	/* fast_tex.S computes the same. Palettes sit side by side in VRAM, so the
+	 * CLUT's x and y both have to reach all the bits. */
+	return &cb_cache[(clut + (clut >> 2) + (clut >> 4) + ((uintptr_t)page >> 4))
+			 & (CB_CACHE_SIZE - 1)];
 }
 
 static void cb_drop_slot(const struct texture_page *page, unsigned int codebook)
 {
 	unsigned int i;
 
+	ft_quick_forget();
+
 	for (i = 0; i < CB_CACHE_SIZE; i++)
-		if (cb_cache[i].page == page && cb_cache[i].codebook == codebook)
+		if (cb_cache[i].page == page && (cb_cache[i].codebook & ~CB_HAS_TR) == codebook)
 			cb_cache[i].page = NULL;
 }
 
@@ -814,17 +876,20 @@ static unsigned int
 find_texture_codebook_slow(struct texture_page *page, uint16_t clut);
 
 static inline unsigned int
-find_texture_codebook(struct texture_page *page, uint16_t clut)
+find_texture_codebook(struct texture_page *page, uint16_t clut, bool *opaque)
 {
 	struct cb_entry *e = cb_slot(page, clut);
 	unsigned int codebook;
 
+	*opaque = true;
 	if (STUB_TEX)
 		return 0;
 
 	if (likely(e->page == page && e->clut == clut
-		   && e->gen == (uint16_t)pvr.inval_counter && e->epoch == cb_epoch))
-		return e->codebook;
+		   && e->gen == (uint16_t)pvr.inval_counter && e->epoch == cb_epoch)) {
+		*opaque = !(e->codebook & CB_HAS_TR);
+		return e->codebook & ~CB_HAS_TR;
+	}
 
 	codebook = find_texture_codebook_slow(page, clut);
 
@@ -833,6 +898,10 @@ find_texture_codebook(struct texture_page *page, uint16_t clut)
 	e->gen = pvr.inval_counter;
 	e->epoch = cb_epoch;
 	e->codebook = codebook;
+	if (WITH_HYBRID_RENDERING && to_texture_page_4bpp(page)->clut[codebook].has_tr) {
+		e->codebook |= CB_HAS_TR;
+		*opaque = false;
+	}
 
 	return codebook;
 }
@@ -895,7 +964,7 @@ find_texture_codebook_slow(struct texture_page *page, uint16_t clut)
 
 	pvr_printf("Load CLUT 0x%04hx at offset %u\n", clut, i);
 
-	load_palette(page, i, clut, bpp4);
+	page4->clut[i].has_tr = load_palette(page, i, clut, bpp4);
 
 	return i;
 }
@@ -1204,6 +1273,7 @@ void invalidate_all_textures(void)
 	unsigned int i;
 
 	pvr.inval_counter++;
+	ft_quick_forget();
 	inval_log_add(0, 0, 1024, 512);
 
 	for (i = 0; i < 32; i++)
@@ -1230,6 +1300,7 @@ static void pvr_update_caches(int x, int y, int w, int h, bool invalidate_only)
 		return;
 
 	pvr.inval_counter++;
+	ft_quick_forget();
 
 	/* Compute bottom-right point coordinates */
 	x2 = x + w;
@@ -2196,6 +2267,10 @@ static void pvr_load_bg(void)
 	}
 }
 
+static pvr_poly_hdr_t poly_textured8 __attribute__((aligned(32)));
+static pvr_poly_hdr_t poly_textured_pt[2] __attribute__((aligned(32)));
+static pvr_poly_hdr_t poly_textured_add[2] __attribute__((aligned(32)));
+
 static void pvr_set_list(pvr_list_t list)
 {
 	pvr.old_blending_is_none = false;
@@ -2204,9 +2279,24 @@ static void pvr_set_list(pvr_list_t list)
 
 	if (WITH_HYBRID_RENDERING) {
 		poly_textured.m0.list_type = list;
+		poly_textured8.m0.list_type = list;
 		poly_nontextured.m0.list_type = list;
 		poly_dummy.m0.list_type = list;
+
+		/* OP polys have nothing to blend with */
+		poly_textured.m2.blend_src = list == PVR_LIST_OP_POLY
+			? PVR_BLEND_ONE : PVR_BLEND_SRCALPHA;
+		poly_textured.m2.blend_dst = list == PVR_LIST_OP_POLY
+			? PVR_BLEND_ZERO : PVR_BLEND_INVSRCALPHA;
+		poly_textured8.m2.blend_src = poly_textured.m2.blend_src;
+		poly_textured8.m2.blend_dst = poly_textured.m2.blend_dst;
 	}
+}
+
+static void pvr_reset_tile_clip(void)
+{
+	if (WITH_CLIPPING)
+		pvr_tile_clip(0.0f, 0.0f, (float)SCREEN_WIDTH, (float)SCREEN_HEIGHT);
 }
 
 __noinline
@@ -2222,9 +2312,7 @@ static void pvr_start_scene(pvr_list_t list)
 
 	if (WITH_CLIPPING) {
 		pvr_add_clip(3);
-
-		/* Reset tile clip */
-		pvr_tile_clip(0.0f, 0.0f, (float)SCREEN_WIDTH, (float)SCREEN_HEIGHT);
+		pvr_reset_tile_clip();
 	}
 }
 
@@ -2232,18 +2320,28 @@ __pvr
 static void poly_enqueue(pvr_list_t list, const struct poly *poly)
 {
 	SNAPCNT(list == PVR_LIST_PT_POLY ? 12 : 13, 1);
-	if (!WITH_HYBRID_RENDERING || likely(list == PVR_LIST_PT_POLY)) {
+	if (!WITH_HYBRID_RENDERING) {
 		if (unlikely(pvr.new_frame))
 			pvr_start_scene(list);
 
 		poly_draw_now(poly);
-	} else if (unlikely(pvr.polybuf_cnt_start == __array_size(polybuf))) {
-		printf("Poly buffer overflow\n");
-	} else {
-		poly_copy(&polybuf[pvr.polybuf_cnt_start++], poly);
+		return;
 	}
+
+	if (unlikely(pvr.new_frame && list != PVR_LIST_TR_POLY))
+		pvr_start_scene(PVR_LIST_OP_POLY);
+
+	if (likely(list == PVR_LIST_OP_POLY))
+		poly_draw_now(poly);
+	else if (unlikely(pvr.polybuf_cnt_start == pvr.polybuf_cnt_end))
+		printf("Poly buffer overflow\n");
+	else if (list == PVR_LIST_TR_POLY)
+		poly_copy(&polybuf[--pvr.polybuf_cnt_end], poly);
+	else
+		poly_copy(&polybuf[pvr.polybuf_cnt_start++], poly);
 }
 
+/* PT polys */
 static void polybuf_render_from_start(void)
 {
 	unsigned int i;
@@ -2258,6 +2356,96 @@ static void polybuf_render_from_start(void)
 	}
 
 	pvr.polybuf_cnt_start = 0;
+}
+
+/* Send finished lines to the TA, and drop them from the cache without a write-back.
+ * One line is being fetched while the one before it is sent.
+ * volatile: the compiler can't see that the store queues go somewhere. */
+__noinline
+static void ta_data_copy(struct pt_line *line, unsigned int nb)
+{
+	struct pt_line *next = line + 1, *end = line + nb, *done;
+	uint32_t sq = pvr_dr_addr;
+
+	if (!nb)
+		return;
+
+	pvr_dr_addr = sq ^ ((nb & 1) << 5);
+
+	dcache_pref_line(line);
+	if (nb > 1)
+		dcache_pref_line(next);
+
+	__asm__ __volatile__(
+		"fschg\n"
+	"1:\n\t"
+		"add	#32, %[next]\n\t"
+		"cmp/hs	%[end], %[next]\n\t"
+		"bt	2f\n\t"
+		"pref	@%[next]\n"
+	"2:\n\t"
+		"mov	%[line], %[done]\n\t"
+		"fmov.d	@%[line]+, dr0\n\t"
+		"xor	%[flip], %[sq]\n\t"
+		"fmov.d	@%[line]+, dr2\n\t"
+		"add	#32, %[sq]\n\t"
+		"fmov.d	@%[line]+, dr4\n\t"
+		"dt	%[nb]\n\t"
+		"fmov.d	@%[line]+, dr6\n\t"
+		"fmov.d	dr6, @-%[sq]\n\t"
+		"ocbi	@%[done]\n\t"
+		"fmov.d	dr4, @-%[sq]\n\t"
+		"fmov.d	dr2, @-%[sq]\n\t"
+		"fmov.d	dr0, @-%[sq]\n\t"
+		"bf/s	1b\n\t"
+		"pref	@%[sq]\n\t"
+		"fschg"
+		: [line] "+r"(line), [next] "+r"(next), [nb] "+r"(nb), [sq] "+r"(sq),
+		  [done] "=&r"(done), "+m"(*(struct pt_line (*)[])line)
+		: [end] "r"(end), [flip] "r"(32)
+		: "fr0", "fr1", "fr2", "fr3", "fr4", "fr5", "fr6", "fr7", "t");
+}
+
+/* POLY_TA_DATA: colors[0] is the index in pt_buf, colors[1] the line count */
+static void ta_data_draw(const struct poly *poly)
+{
+	if (WITH_CLIPPING && unlikely(!(pvr.old_flags & POLY_NOCLIP)))
+		pvr_avoid_tile_clip_glitch();
+
+	/* The next poly can't reuse this header */
+	pvr.old_blending_is_none = false;
+	pvr.old_flags = POLY_NOCLIP;
+
+	ta_data_copy(&pt_buf[poly->colors[0]], poly->colors[1]);
+}
+
+/* TR polys, in the order they were enqueued */
+static void polybuf_render_from_end(void)
+{
+	unsigned int i;
+
+	for (i = __array_size(polybuf); i > pvr.polybuf_cnt_end; i--) {
+		if (i > 1)
+			poly_prefetch(&polybuf[i - 2]);
+
+		if (polybuf[i - 1].flags & POLY_TA_DATA)
+			ta_data_draw(&polybuf[i - 1]);
+		else
+			poly_draw_now(&polybuf[i - 1]);
+		poly_discard(&polybuf[i - 1]);
+	}
+
+	pvr.polybuf_cnt_end = __array_size(polybuf);
+	pvr.add_end = PT_BUF_CNT;
+}
+
+static void pt_buf_render(void)
+{
+	ta_data_copy(pt_buf, pvr.pt_cnt);
+
+	/* The next poly can't reuse the last header */
+	pvr.old_blending_is_none = false;
+	pvr.pt_cnt = 0;
 }
 
 static inline struct vertex_coords
@@ -2437,11 +2625,14 @@ static bool poly_should_clip(const struct poly *poly)
 	unsigned int i;
 
 	if (WITH_CLIPPING && pvr.clip_test) {
+		if (poly->flags & POLY_NOCLIP)
+			return false;
+
 		for (i = 0; i < poly_get_vertex_count(poly); i++) {
-			if (poly->coords[i].x < pvr.draw_x1
-			    || poly->coords[i].x > pvr.draw_x2
-			    || poly->coords[i].y < pvr.draw_y1
-			    || poly->coords[i].y > pvr.draw_y2)
+			if (poly->coords[i].x < pvr.clip_x1
+			    || poly->coords[i].x > pvr.clip_x2
+			    || poly->coords[i].y < pvr.clip_y1
+			    || poly->coords[i].y > pvr.clip_y2)
 				return true;
 		}
 	}
@@ -2456,7 +2647,7 @@ static void process_poly(struct poly *poly, bool scissor)
 	unsigned int i, offt;
 	uint16_t umin, umax;
 	uint8_t codebook;
-	bool check_mask, set_mask, no_clip;
+	bool check_mask, set_mask, no_clip, opaque = true;
 	pvr_list_t list;
 
 	SNAPCNT(1, 1);
@@ -2498,8 +2689,9 @@ static void process_poly(struct poly *poly, bool scissor)
 
 		if (unlikely(poly->bpp == TEXTURE_16BPP)) {
 			poly->tex = page->tex;
+			opaque = false;
 		} else {
-			codebook = find_texture_codebook(page, poly->clut);
+			codebook = find_texture_codebook(page, poly->clut, &opaque);
 			poly->voffset = get_voffset(poly->bpp, codebook);
 
 			if (likely(poly->bpp == TEXTURE_4BPP))
@@ -2537,7 +2729,7 @@ static void process_poly(struct poly *poly, bool scissor)
 			}
 		} else {
 			if (WITH_HYBRID_RENDERING && no_clip)
-				list = PVR_LIST_PT_POLY;
+				list = opaque ? PVR_LIST_OP_POLY : PVR_LIST_PT_POLY;
 			else
 				list = PVR_LIST_TR_POLY;
 
@@ -2757,6 +2949,43 @@ static inline bool pvr_clip_test(void)
 		|| pvr.draw_y2 != gpu.screen.vres;
 }
 
+/* A polygon inside this window is inside the draw area, and can't be 1024 wide or
+ * 512 high (the GPU drops those). A draw area without an edge gets one that is
+ * well off the screen; what falls outside of the window is looked at in full. */
+static void ft_quick_update_window(void)
+{
+	int x1 = pvr.clip_test ? pvr.clip_x1 : INT16_MIN;
+	int x2 = pvr.clip_test ? pvr.clip_x2 : INT16_MAX;
+	int y1 = pvr.clip_test ? pvr.clip_y1 : INT16_MIN;
+	int y2 = pvr.clip_test ? pvr.clip_y2 : INT16_MAX;
+
+	x1 = x1 < -200 ? -200 : x1;
+	y1 = y1 < -16 ? -16 : y1;
+	x2 = x2 > x1 + 1023 ? x1 + 1023 : x2;
+	y2 = y2 > y1 + 511 ? y1 + 511 : y2;
+
+	ft_quick.x0 = x1 - pvr.draw_offt_x;
+	ft_quick.width = x2 - x1;
+	ft_quick.y0 = y1 - pvr.draw_offt_y;
+	ft_quick.height = y2 - y1;
+
+	if (x2 < x1 || y2 < y1) {
+		/* Nothing is inside */
+		ft_quick.x0 = INT32_MAX / 2;
+		ft_quick.width = 0;
+	}
+}
+
+static void pvr_update_clip_test(void)
+{
+	pvr.clip_test = pvr_clip_test();
+	pvr.clip_x1 = pvr.draw_x1 <= 0 ? INT16_MIN : pvr.draw_x1;
+	pvr.clip_y1 = pvr.draw_y1 <= 0 ? INT16_MIN : pvr.draw_y1;
+	pvr.clip_x2 = pvr.draw_x2 >= gpu.screen.hres ? INT16_MAX : pvr.draw_x2;
+	pvr.clip_y2 = pvr.draw_y2 >= gpu.screen.vres ? INT16_MAX : pvr.draw_y2;
+	ft_quick_update_window();
+}
+
 /* FAST POLY PATH. The common polygon (opaque, no mask bits, fully inside the draw
  * area, untextured or 4bpp) goes straight from the GP0 packet to store-queue vertices:
  * no struct poly, no process_poly/poly_enqueue/poly_draw_now/draw_prim layers, the SQ
@@ -2827,7 +3056,7 @@ fast_poly_t(const uint32_t *buf, const uint32_t cmd)
 					|| (c & 0xff0000) > 0x800000;
 			}
 			if (bright && (!WITH_HYBRID_RENDERING || WITH_BILINEAR
-				       || unlikely(pvr.polybuf_cnt_start == __array_size(polybuf))))
+				       || unlikely(pvr.polybuf_cnt_start == pvr.polybuf_cnt_end)))
 				return false;
 		}
 	}
@@ -2858,14 +3087,15 @@ fast_poly_t(const uint32_t *buf, const uint32_t cmd)
 		int y0 = y_min + pvr.draw_offt_y, y1 = y_max + pvr.draw_offt_y;
 
 		if (x0 < INT16_MIN || x1 > INT16_MAX || y0 < INT16_MIN || y1 > INT16_MAX
-		    || x0 < pvr.draw_x1 || x1 > pvr.draw_x2
-		    || y0 < pvr.draw_y1 || y1 > pvr.draw_y2)
+		    || x0 < pvr.clip_x1 || x1 > pvr.clip_x2
+		    || y0 < pvr.clip_y1 || y1 > pvr.clip_y2)
 			return false;
 	}
 
 	if (textured) {
 		uint64_t bm, to_load;
 		unsigned int codebook;
+		bool opaque;
 
 		bm = block_mask_fast(umin, umax, vmin, vmax);
 		if (unlikely((page->inuse_mask | page->old_inuse_mask) & ~page->block_mask & bm))
@@ -2877,7 +3107,9 @@ fast_poly_t(const uint32_t *buf, const uint32_t cmd)
 		if (unlikely(to_load))
 			update_texture(page, texpage & 0x1f, to_load);
 
-		codebook = find_texture_codebook(page, (buf[1 + 1] >> 16) & 0x7fff);
+		codebook = find_texture_codebook(page, (buf[1 + 1] >> 16) & 0x7fff, &opaque);
+		if (WITH_HYBRID_RENDERING && !opaque)
+			return false;	/* PT list; nothing above is wrong to redo */
 		voffset = get_voffset(TEXTURE_4BPP, codebook);
 		tex = (pvr_ptr_t)&page->vq->codebook4[codebook];
 	}
@@ -2962,7 +3194,7 @@ fast_poly_t(const uint32_t *buf, const uint32_t cmd)
 
 	if (textured && !raw_tex && unlikely(bright)) {
 		/* the additive pass process_poly() queues for the TR list */
-		struct poly *bp = &polybuf[pvr.polybuf_cnt_start++];
+		struct poly *bp = &polybuf[--pvr.polybuf_cnt_end];
 		uint32_t col = 0xffffff;
 
 		poly_alloc_cache(bp);
@@ -3000,7 +3232,16 @@ fast_poly_t(const uint32_t *buf, const uint32_t cmd)
  * channel (the function never carries between bytes), so a vertex colour is
  * three table loads instead of a byteswap and the doubling arithmetic. */
 static uint8_t tex_col_lut[256];
-static pvr_poly_hdr_t poly_textured8 __attribute__((aligned(32)));
+
+/* Bright polys use their colours as they are */
+static uint8_t bright_col_lut[256];
+
+/* fast_tex_asm() found something missing that is quick to put right. Do that and
+ * let it start over, rather than drawing the whole polygon in C. Nothing was
+ * committed yet, and each of these removes its own cause. */
+bool fast_tex_fix_cb(const uint32_t *buf, uint32_t cmd, struct texture_page *page,
+		     uint32_t clut) __attribute__((used));
+bool fast_tex_fix_clip(const uint32_t *buf, uint32_t cmd) __attribute__((used));
 
 /* What fast_tex.S (fast_tex_asm) needs from this file. The assembly also uses
  * the pvr_renderer offsets asserted below and these bits of the word at 36:
@@ -3013,18 +3254,22 @@ struct ft_ctx {
 	const uint8_t *lut;		/*  16 */
 	const pvr_poly_hdr_t *tmpl;	/*  20 */
 	uint16_t *inval;		/*  24 */
-	struct texture_page *page4[32];	/*  28 */
-	struct texture_page *page8[32];	/* 156 */
+	const uint8_t *bright_lut;	/*  28: NULL if C must handle bright polys */
+	unsigned int *bufs;		/*  32: &pvr.polybuf_cnt_start */
+	struct pt_line *pt_buf;		/*  36 */
+	const pvr_poly_hdr_t *pt_hdr;	/*  40 */
+	struct texture_page *page4[32];	/*  44 */
+	struct texture_page *page8[32];	/* 172 */
 };
-struct ft_ctx ft_ctx __attribute__((used));
+struct ft_ctx ft_ctx __attribute__((used, aligned(32)));
 bool fast_tex_asm(const uint32_t *buf, uint32_t cmd);
 bool fast_tex_c(const uint32_t *buf, const uint32_t cmd) __attribute__((used));
 
 _Static_assert(offsetof(struct pvr_renderer, zoffset) == 8, "fast_tex.S");
-_Static_assert(offsetof(struct pvr_renderer, draw_x1) == 12, "fast_tex.S");
-_Static_assert(offsetof(struct pvr_renderer, draw_y1) == 14, "fast_tex.S");
-_Static_assert(offsetof(struct pvr_renderer, draw_x2) == 16, "fast_tex.S");
-_Static_assert(offsetof(struct pvr_renderer, draw_y2) == 18, "fast_tex.S");
+_Static_assert(offsetof(struct pvr_renderer, clip_x1) == 12, "fast_tex.S");
+_Static_assert(offsetof(struct pvr_renderer, clip_y1) == 14, "fast_tex.S");
+_Static_assert(offsetof(struct pvr_renderer, clip_x2) == 16, "fast_tex.S");
+_Static_assert(offsetof(struct pvr_renderer, clip_y2) == 18, "fast_tex.S");
 _Static_assert(offsetof(struct pvr_renderer, draw_offt_x) == 24, "fast_tex.S");
 _Static_assert(offsetof(struct pvr_renderer, draw_offt_y) == 26, "fast_tex.S");
 _Static_assert(offsetof(struct pvr_renderer, inval_counter) == 38, "fast_tex.S");
@@ -3032,13 +3277,19 @@ _Static_assert(offsetof(struct pvr_renderer, old_flags)
 	       == offsetof(struct pvr_renderer, old_blending_is_none) + 2, "fast_tex.S");
 _Static_assert(offsetof(struct pvr_renderer, old_tex)
 	       == offsetof(struct pvr_renderer, old_blending_is_none) + 4, "fast_tex.S");
+_Static_assert(sizeof(struct ft_quick) == 32 && offsetof(struct ft_quick, key) == 16, "fast_tex.S");
 _Static_assert(offsetof(struct texture_page, tex) == 8, "fast_tex.S");
 _Static_assert(offsetof(struct texture_page, block_mask) == 12, "fast_tex.S");
 _Static_assert(offsetof(struct texture_page, inuse_mask) == 20, "fast_tex.S");
 _Static_assert(sizeof(struct cb_entry) == 12 && offsetof(struct cb_entry, clut) == 4
 	       && offsetof(struct cb_entry, gen) == 6 && offsetof(struct cb_entry, epoch) == 8
 	       && offsetof(struct cb_entry, codebook) == 10, "fast_tex.S");
-_Static_assert(offsetof(struct ft_ctx, page4) == 28 && offsetof(struct ft_ctx, page8) == 156,
+_Static_assert(offsetof(struct ft_ctx, page4) == 44 && offsetof(struct ft_ctx, page8) == 172,
+	       "fast_tex.S");
+#define BUFS_OFFT(x) (offsetof(struct pvr_renderer, x) \
+		      - offsetof(struct pvr_renderer, polybuf_cnt_start))
+_Static_assert(BUFS_OFFT(polybuf_cnt_end) == 4 && BUFS_OFFT(pt_cnt) == 8
+	       && BUFS_OFFT(add_end) == 12 && BUFS_OFFT(pt_old_tex) == 16,
 	       "fast_tex.S");
 _Static_assert(sizeof(struct pvr_vq_codebook_4bpp) == 256
 	       && sizeof(struct pvr_vq_codebook_8bpp) == 2048
@@ -3056,6 +3307,11 @@ static void tex_col_lut_init(void)
 	ft_ctx.lut = tex_col_lut;
 	ft_ctx.tmpl = &poly_textured;
 	ft_ctx.inval = &pvr.inval_counter;
+	if (WITH_HYBRID_RENDERING && !WITH_BILINEAR)
+		ft_ctx.bright_lut = bright_col_lut;
+	ft_ctx.bufs = &pvr.polybuf_cnt_start;
+	ft_ctx.pt_buf = pt_buf;
+	ft_ctx.pt_hdr = poly_textured_pt;
 	for (x = 0; x < 32; x++) {
 		ft_ctx.page4[x] = &pvr.textures4[x].base;
 		ft_ctx.page8[x] = &pvr.textures8[x].base;
@@ -3063,9 +3319,25 @@ static void tex_col_lut_init(void)
 
 	for (x = 0; x < 256; x++)
 		tex_col_lut[x] = (uint8_t)get_tex_vertex_color(x);
+	for (x = 0; x < 256; x++)
+		bright_col_lut[x] = x;
 
 	poly_textured8 = poly_textured;
 	poly_textured8.m2.u_size = PVR_UV_SIZE_512;
+
+	poly_textured_pt[0] = poly_textured;
+	poly_textured_pt[0].m0.list_type = PVR_LIST_PT_POLY;
+	poly_textured_pt[0].m2.blend_src = PVR_BLEND_SRCALPHA;
+	poly_textured_pt[0].m2.blend_dst = PVR_BLEND_INVSRCALPHA;
+	poly_textured_pt[1] = poly_textured_pt[0];
+	poly_textured_pt[1].m2.u_size = PVR_UV_SIZE_512;
+
+	for (x = 0; x < 2; x++) {
+		poly_textured_add[x] = poly_textured_pt[x];
+		poly_textured_add[x].m0.list_type = PVR_LIST_TR_POLY;
+		poly_textured_add[x].m2.blend_src = PVR_BLEND_ONE;
+		poly_textured_add[x].m2.blend_dst = PVR_BLEND_ONE;
+	}
 }
 
 /* One vertex into the store queue at sq: argb, v, u, (z kept), y, x written
@@ -3111,6 +3383,97 @@ static void fast_tex_hdr(uint16_t flags, pvr_ptr_t tex, unsigned int bpp)
 	pvr_dr_commit(sq_hdr);
 }
 
+/* codebook cache miss; the texture blocks are loaded */
+__noinline
+bool fast_tex_fix_cb(const uint32_t *buf, uint32_t cmd, struct texture_page *page,
+		     uint32_t clut)
+{
+	bool opaque;
+
+	if (STUB_TEX)
+		return fast_tex_c(buf, cmd);
+
+	find_texture_codebook(page, clut, &opaque);
+
+	return fast_tex_asm(buf, cmd);
+}
+
+/* the previous polygon was drawn with tile clipping */
+__noinline
+bool fast_tex_fix_clip(const uint32_t *buf, uint32_t cmd)
+{
+	pvr_avoid_tile_clip_glitch();
+	pvr.old_flags |= POLY_NOCLIP;
+	pvr.old_blending_is_none = false;	/* resend the header */
+
+	return fast_tex_asm(buf, cmd);
+}
+
+/* A textured polygon for the PT list: same header and vertices as fast_tex_c()
+ * writes to the TA, but stored in pt_buf. The caller checked there is room. */
+__noinline
+static void fast_tex_pt(const uint32_t *buf, uint32_t cmd, bool bright,
+			unsigned int bpp, uint16_t voffset, pvr_ptr_t tex,
+			unsigned int usub, unsigned int ushift, float z)
+{
+	const bool multicolor = cmd & 0x10, raw_tex = cmd & 0x01;
+	const unsigned int nb = 3 + !!(cmd & 0x08);
+	const unsigned int stride = 2 + multicolor;
+	const int16_t ox = pvr.draw_offt_x, oy = pvr.draw_offt_y;
+	struct pt_line *dst = &pt_buf[pvr.pt_cnt];
+	const uint32_t *p;
+	uint32_t c = 0xffffff;
+	unsigned int i;
+
+	if (!pvr.pt_cnt || tex != pvr.pt_old_tex) {
+		pvr_poly_hdr_t *hdr = (pvr_poly_hdr_t *)dst++;
+
+		dcache_alloc_line(hdr);
+		copy32(hdr, &poly_textured_pt[bpp == TEXTURE_8BPP]);
+		hdr->m3 = (struct pvr_poly_hdr_mode3){
+			.txr_base = to_pvr_txr_ptr(tex),
+			.nontwiddled = true,
+			.vq_en = true,
+			.pixel_mode = PVR_PIXEL_MODE_ARGB1555,
+		};
+		pvr.pt_old_tex = tex;
+	}
+
+	for (i = 0, p = buf + 1; i < nb; i++, p += stride) {
+		register float fr0 asm("fr0") = (float)(int16_t)((int16_t)p[0] + ox);
+		register float fr1 asm("fr1") = (float)(int16_t)((int16_t)(p[0] >> 16) + oy);
+		register float fr2 asm("fr2") = (float)(int)(((uint8_t)p[1] - usub) << ushift);
+		register float fr3 asm("fr3") = (float)(int)((uint8_t)(p[1] >> 8) + voffset);
+		pvr_vertex_t *vert = (pvr_vertex_t *)dst++;
+
+		if (!raw_tex && (i == 0 || multicolor)) {
+			uint32_t w = p[-1];
+
+			if (bright)
+				c = __builtin_bswap32(w) >> 8;
+			else
+				c = ((uint32_t)tex_col_lut[w & 0xff] << 16)
+					| ((uint32_t)tex_col_lut[(w >> 8) & 0xff] << 8)
+					| tex_col_lut[(w >> 16) & 0xff];
+		}
+
+		asm inline("ftrv xmtrx, fv0\n"
+			   : "+f"(fr0), "+f"(fr1), "+f"(fr2), "+f"(fr3));
+
+		dcache_alloc_line(vert);
+		vert->flags = i == nb - 1 ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
+		vert->x = fr0;
+		vert->y = fr1;
+		vert->z = z;
+		vert->u = fr2 + COORDS_U_OFFSET;
+		vert->v = fr3 + COORDS_V_OFFSET;
+		vert->argb = c;
+		vert->oargb = 0;
+	}
+
+	pvr.pt_cnt = dst - pt_buf;
+}
+
 /* the additive pass process_poly() queues for a bright polygon */
 __noinline
 static void fast_tex_bright(const uint32_t *buf, unsigned int nb, unsigned int stride,
@@ -3118,7 +3481,7 @@ static void fast_tex_bright(const uint32_t *buf, unsigned int nb, unsigned int s
 			    unsigned int bpp, uint16_t voffset, pvr_ptr_t tex,
 			    unsigned int usub, unsigned int ushift)
 {
-	struct poly *bp = &polybuf[pvr.polybuf_cnt_start++];
+	struct poly *bp = &polybuf[--pvr.polybuf_cnt_end];
 	const uint32_t *p;
 	uint32_t col = 0xffffff;
 	unsigned int i;
@@ -3151,6 +3514,76 @@ static void fast_tex_bright(const uint32_t *buf, unsigned int nb, unsigned int s
 	}
 }
 
+static inline void ta_vertex_copy(uint32_t *dst, const uint32_t *src, uint32_t z)
+{
+	dst[0] = src[0];
+	dst[1] = src[1];
+	dst[2] = src[2];
+	dst[3] = z;
+	dst[4] = src[4];
+	dst[5] = src[5];
+	dst[6] = src[6];
+	dst[7] = src[7];
+}
+
+/* Second half of a bright polygon, called by fast_tex.S (which checked there is
+ * room). A bright polygon is drawn twice with the same vertices: the base pass at
+ * depth z, and an additive one just in front, in the TR list.
+ * info: vertex count, 0x100 = 8bpp, 0x200 = the base pass is for the PT list.
+ * If it is, vert is that finished pass in pt_buf. If not, vert is where the
+ * additive pass goes, already complete, and the base pass is still to be sent. */
+void fast_tex_bright_out(struct pt_line *vert, uint32_t info, pvr_ptr_t tex,
+			 uint32_t z) __attribute__((used));
+__noinline
+void fast_tex_bright_out(struct pt_line *vert, uint32_t info, pvr_ptr_t tex,
+			 uint32_t z)
+{
+	unsigned int i, nb = info & 0x7, bpp = (info >> 8) & 1;
+	struct pt_line *rec;
+	pvr_poly_hdr_t *hdr;
+	struct poly *poly;
+	uint16_t flags;
+	uint32_t *sq;
+
+	pvr.add_end -= nb + 1;
+	rec = &pt_buf[pvr.add_end];
+	hdr = (pvr_poly_hdr_t *)rec;
+
+	dcache_alloc_line(hdr);
+	copy32(hdr, &poly_textured_add[bpp]);
+	hdr->m3 = (struct pvr_poly_hdr_mode3){
+		.txr_base = to_pvr_txr_ptr(tex),
+		.nontwiddled = true,
+		.vq_en = true,
+		.pixel_mode = PVR_PIXEL_MODE_ARGB1555,
+	};
+
+	if (info & 0x200) {
+		for (i = 0; i < nb; i++) {
+			dcache_alloc_line(&rec[i + 1]);
+			ta_vertex_copy(rec[i + 1].w, vert[i].w, z + (1 << 8));
+		}
+	} else {
+		flags = POLY_TEXTURED | POLY_NOCLIP | POLY_BRIGHT
+			| (nb == 4 ? POLY_4VERTEX : 0);
+		if (!(pvr.old_blending_is_none && pvr.old_flags == flags
+		      && tex == pvr.old_tex))
+			fast_tex_hdr(flags, tex, bpp);
+
+		for (i = 0; i < nb; i++) {
+			sq = (uint32_t *)pvr_dr_target();
+			ta_vertex_copy(sq, vert[i].w, z);
+			pvr_dr_commit(sq);
+		}
+	}
+
+	poly = &polybuf[--pvr.polybuf_cnt_end];
+	poly_alloc_cache(poly);
+	poly->flags = POLY_TA_DATA;
+	poly->colors[0] = pvr.add_end;
+	poly->colors[1] = nb + 1;
+}
+
 /* FAST TEXTURED POLYGON (GP0 24-3f, not semi-transparent, 4bpp): one routine
  * for flat/gouraud/raw and 3/4 vertices so it stays in the I-cache. Same
  * checks, same state changes and the same TA bytes as fast_poly_t(). */
@@ -3170,7 +3603,7 @@ bool fast_tex_c(const uint32_t *buf, const uint32_t cmd)
 	uint16_t flags, voffset, texpage;
 	uint32_t sq, c;
 	unsigned int bpp, ushift = 0, usub = 0, page_id;
-	bool bright = false;
+	bool bright = false, opaque;
 	float z;
 
 	if ((cmd & 0x02) | pvr.set_mask | pvr.check_mask | pvr.new_frame)
@@ -3189,7 +3622,7 @@ bool fast_tex_c(const uint32_t *buf, const uint32_t cmd)
 				|| (c & 0xff0000) > 0x800000;
 		}
 		if (bright && (!WITH_HYBRID_RENDERING || WITH_BILINEAR
-			       || unlikely(pvr.polybuf_cnt_start == __array_size(polybuf))))
+			       || unlikely(pvr.polybuf_cnt_start == pvr.polybuf_cnt_end)))
 			return false;
 	}
 
@@ -3240,8 +3673,8 @@ bool fast_tex_c(const uint32_t *buf, const uint32_t cmd)
 		int y0 = y_min + pvr.draw_offt_y, y1 = y_max + pvr.draw_offt_y;
 
 		if (x0 < INT16_MIN || x1 > INT16_MAX || y0 < INT16_MIN || y1 > INT16_MAX
-		    || x0 < pvr.draw_x1 || x1 > pvr.draw_x2
-		    || y0 < pvr.draw_y1 || y1 > pvr.draw_y2)
+		    || x0 < pvr.clip_x1 || x1 > pvr.clip_x2
+		    || y0 < pvr.clip_y1 || y1 > pvr.clip_y2)
 			return false;
 	}
 
@@ -3256,7 +3689,9 @@ bool fast_tex_c(const uint32_t *buf, const uint32_t cmd)
 	if (unlikely(to_load))
 		update_texture(page, page_id, to_load);
 
-	codebook = find_texture_codebook(page, (buf[1 + 1] >> 16) & 0x7fff);
+	codebook = find_texture_codebook(page, (buf[1 + 1] >> 16) & 0x7fff, &opaque);
+	if (WITH_HYBRID_RENDERING && !opaque && unlikely(pvr.pt_cnt + 5 > pvr.add_end))
+		return false;	/* full: use polybuf. Nothing above is wrong to redo */
 	if (bpp == TEXTURE_4BPP) {
 		voffset = NB_CODEBOOKS_4BPP - 1 - codebook;
 		tex = (pvr_ptr_t)&page->vq->codebook4[codebook];
@@ -3269,6 +3704,11 @@ bool fast_tex_c(const uint32_t *buf, const uint32_t cmd)
 	flags = POLY_TEXTURED | ((cmd & 0x08) ? POLY_4VERTEX : 0)
 		| (WITH_CLIPPING ? POLY_NOCLIP : 0) | (bright ? POLY_BRIGHT : 0);
 	z = get_zvalue(pvr.zoffset++);
+
+	if (WITH_HYBRID_RENDERING && !opaque) {
+		fast_tex_pt(buf, cmd, bright, bpp, voffset, tex, usub, ushift, z);
+		goto out_bright;
+	}
 
 	if (!(pvr.old_blending_is_none && pvr.old_flags == flags && tex == pvr.old_tex)) {
 		fast_tex_hdr(flags, tex, bpp);
@@ -3312,6 +3752,7 @@ bool fast_tex_c(const uint32_t *buf, const uint32_t cmd)
 	}
 	pvr_dr_addr = sq;
 
+out_bright:
 	if (!raw_tex && unlikely(bright))
 		fast_tex_bright(buf, nb, stride, multicolor, flags, page_id, bpp,
 				voffset, tex, usub, ushift);
@@ -3330,11 +3771,9 @@ FAST_POLY_V(0x08) FAST_POLY_V(0x09) FAST_POLY_V(0x0c) FAST_POLY_V(0x0d)
 FAST_POLY_V(0x10) FAST_POLY_V(0x11) FAST_POLY_V(0x14) FAST_POLY_V(0x15)
 FAST_POLY_V(0x18) FAST_POLY_V(0x19) FAST_POLY_V(0x1c) FAST_POLY_V(0x1d)
 
-static inline bool fast_poly(const uint32_t *buf, uint32_t cmd)
+__noinline
+static bool fast_poly_c(const uint32_t *buf, uint32_t cmd)
 {
-	if (FAST_TEX && (cmd & 0x04))
-		return fast_tex_asm(buf, cmd);
-
 	switch (cmd & 0x1f) {
 	case 0x00: return fast_poly_0x00(buf);
 	case 0x01: return fast_poly_0x01(buf);
@@ -3356,9 +3795,17 @@ static inline bool fast_poly(const uint32_t *buf, uint32_t cmd)
 	}
 }
 
-__pvr
+static inline bool fast_poly(const uint32_t *buf, uint32_t cmd)
+{
+	if (FAST_TEX && (cmd & 0x04))
+		return fast_tex_asm(buf, cmd);
+
+	return fast_poly_c(buf, cmd);
+}
+
 /* One GP0 command, in list order. Called from process_gpu_commands() for
  * anything queued in cmdbuf, and straight from do_cmd_list() (DIRECT_GP0). */
+__pvr
 static __attribute__((always_inline)) inline void
 process_gpu_command(const union PacketBuffer *pbuffer, uint32_t cmd,
 		    unsigned int len_polyline, bool fast_tried)
@@ -3422,7 +3869,7 @@ process_gpu_command(const union PacketBuffer *pbuffer, uint32_t cmd,
 			pvr.draw_y1 = draw_y - pvr.start_y;
 
 			if (WITH_CLIPPING) {
-				pvr.clip_test = pvr_clip_test();
+				pvr_update_clip_test();
 
 				if (!pvr.new_frame && draw_updated)
 					pvr_add_clip(pvr.zoffset++);
@@ -3440,7 +3887,7 @@ process_gpu_command(const union PacketBuffer *pbuffer, uint32_t cmd,
 			pvr.draw_y2 = draw_y - pvr.start_y;
 
 			if (WITH_CLIPPING) {
-				pvr.clip_test = pvr_clip_test();
+				pvr_update_clip_test();
 
 				if (!pvr.new_frame && draw_updated)
 					pvr_add_clip(pvr.zoffset++);
@@ -3453,6 +3900,7 @@ process_gpu_command(const union PacketBuffer *pbuffer, uint32_t cmd,
 			pvr.draw_dy = ((int32_t)pbuffer->U4[0] << 10) >> 21;
 			pvr.draw_offt_x = pvr.draw_dx - pvr.start_x + gpu.screen.x;
 			pvr.draw_offt_y = pvr.draw_dy - pvr.start_y + gpu.screen.y;
+			ft_quick_update_window();
 			if (0)
 				pvr_printf("Set drawing offsets to %dx%d\n",
 					   pvr.draw_dx, pvr.draw_dy);
@@ -3725,7 +4173,7 @@ floor_poly_t(const uint32_t *buf, const uint32_t cmd)
 	float z;
 
 	if (unlikely(pvr.new_frame))
-		pvr_start_scene(PVR_LIST_PT_POLY);
+		pvr_start_scene(WITH_HYBRID_RENDERING ? PVR_LIST_OP_POLY : PVR_LIST_PT_POLY);
 
 	SNAPCNT(14, 1);
 	z = get_zvalue(pvr.zoffset++);
@@ -4104,6 +4552,9 @@ void hw_render_start(void)
 	pvr.cmdbuf_offt = 0;
 	pvr.old_blending_is_none = false;
 	pvr.polybuf_cnt_start = 0;
+	pvr.polybuf_cnt_end = __array_size(polybuf);
+	pvr.pt_cnt = 0;
+	pvr.add_end = PT_BUF_CNT;
 	pvr.nb_clips = 0;
 
 	reset_texture_pages();
@@ -4123,10 +4574,9 @@ static void pvr_render_black_square(uint16_t x0, uint16_t x1,
 
 static void pvr_render_outlines(void)
 {
-	float z = get_zvalue(pvr.zoffset++);
+	/* In front of everything, including what pvr_render_fb() adds later */
+	float z = get_zvalue(pvr.zoffset + 256);
 	pvr_poly_hdr_t *sq_hdr;
-
-	pvr_list_begin(PVR_LIST_OP_POLY);
 
 	sq_hdr = pvr_dr_target();
 	copy32(sq_hdr, &op_black_header);
@@ -4143,8 +4593,6 @@ static void pvr_render_outlines(void)
 		pvr_render_black_square(0, gpu.screen.hres,
 					gpu.screen.y + gpu.screen.h,
 					gpu.screen.vres, z);
-
-	pvr_list_finish();
 }
 
 static void render_mod_strip(const struct cube_vertex *vertices,
@@ -4301,6 +4749,7 @@ void renderer_batch_end(void)
 		matrix_restore();
 }
 
+
 void hw_render_stop(void)
 {
 	bool overpaint;
@@ -4309,15 +4758,17 @@ void hw_render_stop(void)
 
 	process_gpu_commands();
 
-	if (unlikely(pvr.new_frame)) {
-		pvr_start_scene(PVR_LIST_TR_POLY);
-	} else if (WITH_HYBRID_RENDERING) {
-		pvr_list_finish();
-		pvr_set_list(PVR_LIST_TR_POLY);
-	}
+	if (unlikely(pvr.new_frame))
+		pvr_start_scene(WITH_HYBRID_RENDERING ? PVR_LIST_OP_POLY : PVR_LIST_TR_POLY);
 
-	if (WITH_HYBRID_RENDERING && likely(pvr.polybuf_cnt_start))
-		polybuf_render_from_start();
+	if (WITH_HYBRID_RENDERING) {
+		/* The OP list is the one that's open */
+		pvr_render_outlines();
+		pvr_list_finish();
+
+		pvr_set_list(PVR_LIST_TR_POLY);
+		polybuf_render_from_end();
+	}
 
 	if (!WITH_24BPP) {
 		overpaint = pvr.start_x == pvr.view_x
@@ -4348,7 +4799,17 @@ void hw_render_stop(void)
 	if (pvr.has_bg)
 		pvr_load_bg();
 
-	pvr_render_outlines();
+	if (!WITH_HYBRID_RENDERING) {
+		pvr_list_begin(PVR_LIST_OP_POLY);
+		pvr_render_outlines();
+		pvr_list_finish();
+	} else if (likely(pvr.polybuf_cnt_start || pvr.pt_cnt)) {
+		pvr_set_list(PVR_LIST_PT_POLY);
+		pvr_reset_tile_clip();
+		polybuf_render_from_start();
+		pt_buf_render();
+		pvr_list_finish();
+	}
 
 	if (WITH_CLIPPING && pvr.nb_clips)
 		pvr_render_modifier_volumes();
@@ -4363,6 +4824,7 @@ void hw_render_stop(void)
 	pvr.start_y = pvr.view_y;
 	pvr.draw_offt_x = pvr.draw_dx - pvr.start_x + gpu.screen.x;
 	pvr.draw_offt_y = pvr.draw_dy - pvr.start_y + gpu.screen.y;
+	ft_quick_update_window();
 
 	matrix_restore();
 }
