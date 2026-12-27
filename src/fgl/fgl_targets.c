@@ -101,7 +101,13 @@ void fgl_run_fill_targets(fgl_targets *t)
 	t->mfc      = (u32)(uintptr_t)fgl_mfc;
 	t->rfe      = (u32)(uintptr_t)fgl_rfe;
 	t->cp2_ctrl_gen = (u32)(uintptr_t)&psxCP2Gen[0];
+#ifdef FGL_DEBUG_WILD_STORE
+	/* Adds a range check to every emitted store.  It also fires on valid
+	 * stores to the RAM mirrors (2-8 MB), e.g. Tomb Raider's 0x007fff28. */
 	t->wild     = (u32)(uintptr_t)fgl_wild_store;
+#else
+	t->wild     = 0;
+#endif
 	t->gte_body = fgl_gte_body;
 	t->gte_leaf = fgl_gte_leaf;
 	t->user     = NULL;
