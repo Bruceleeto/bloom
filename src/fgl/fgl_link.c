@@ -126,8 +126,6 @@
  * `full` in the links report is the refusal count and is the number to watch:
  * if it is not zero, this is too small and the emulator is on the cliff. */
 #define FGL_MAX_LINKS 16384
-static uint32_t fgl_link_site[FGL_MAX_LINKS];
-
 /* WHICH TABLE SLOT EACH SITE BRANCHES AT, so that a teardown can be about the
  * code that actually died.
  *
@@ -137,7 +135,13 @@ static uint32_t fgl_link_site[FGL_MAX_LINKS];
  * exactly when its index falls in that window.  Comparing indices makes the
  * two agree by construction instead of by both getting the segment masking
  * right separately. */
-static uint32_t fgl_link_slot[FGL_MAX_LINKS];
+/* `site` and `slot` share a line because the teardowns below scan both. As
+ * separate arrays of 64 KiB they mapped to the same operand cache lines, and
+ * nearly every load of a sweep missed. */
+static struct {
+	uint32_t slot;
+	uint32_t site;
+} fgl_links[FGL_MAX_LINKS];
 
 /* The guest PC each site branches to, kept so that a teardown can put it back
  * in the site's literal -- see `fgl_link_restore`. */
@@ -230,6 +234,16 @@ unsigned fgl_link_calls, fgl_link_bad_site;
 unsigned fgl_unlink_calls[LIGHTREC_UNLINK_N];
 unsigned fgl_unlink_links[LIGHTREC_UNLINK_N];
 
+/* Forget entry i. The order of the table means nothing, so the last entry
+ * fills the hole and a sweep only writes where it removes something. */
+static void fgl_link_drop(unsigned i)
+{
+	fgl_link_pgcnt[fgl_links[i].slot >> FGL_LINK_PAGE_SHIFT]--;
+	fgl_n_links--;
+	fgl_links[i] = fgl_links[fgl_n_links];
+	fgl_link_pc[i] = fgl_link_pc[fgl_n_links];
+}
+
 static void fgl_link_restore(struct lightrec_state *state, uint32_t site,
 			     uint32_t pc)
 {
@@ -268,7 +282,7 @@ void fgl_unlink_all(struct lightrec_state *state, unsigned why)
 		return;
 
 	for (i = 0; i < fgl_n_links; i++)
-		fgl_link_restore(state, fgl_link_site[i], fgl_link_pc[i]);
+		fgl_link_restore(state, fgl_links[i].site, fgl_link_pc[i]);
 
 	fgl_link_undone += fgl_n_links;
 	fgl_n_links = 0;
@@ -286,9 +300,7 @@ void fgl_unlink_all(struct lightrec_state *state, unsigned why)
  *
  * A site is stale when the slot it branches at is one of the cleared ones, and
  * no other site is affected, so only that window is torn down and the rest of
- * the table is compacted down over the holes.  Order within the table means
- * nothing -- it is walked whole or not at all -- so compacting is just a
- * second index.
+ * the table stays where it is (fgl_link_drop).
  *
  * FREEING CODE IS THE OTHER CASE, and it is `fgl_unlink_block` below.  This
  * one restores sites, which means writing to them, so it is only sound while
@@ -296,7 +308,7 @@ void fgl_unlink_all(struct lightrec_state *state, unsigned why)
 void fgl_unlink_range(struct lightrec_state *state, u32 first, u32 n,
 		      unsigned why)
 {
-	unsigned i, keep = 0, hit = 0;
+	unsigned i = 0, hit = 0;
 	u32 last = first + n;
 
 	fgl_unlink_calls[why]++;
@@ -304,23 +316,17 @@ void fgl_unlink_range(struct lightrec_state *state, u32 first, u32 n,
 	if (!n || !fgl_links_in_range(first, last))
 		return;
 
-	for (i = 0; i < fgl_n_links; i++) {
-		if (fgl_link_slot[i] >= first && fgl_link_slot[i] < last) {
-			fgl_link_restore(state, fgl_link_site[i],
+	while (i < fgl_n_links) {
+		if (fgl_links[i].slot >= first && fgl_links[i].slot < last) {
+			fgl_link_restore(state, fgl_links[i].site,
 					 fgl_link_pc[i]);
-			fgl_link_pgcnt[fgl_link_slot[i]
-					>> FGL_LINK_PAGE_SHIFT]--;
+			fgl_link_drop(i);
 			hit++;
-			continue;
+		} else {
+			i++;
 		}
-
-		fgl_link_site[keep] = fgl_link_site[i];
-		fgl_link_slot[keep] = fgl_link_slot[i];
-		fgl_link_pc[keep] = fgl_link_pc[i];
-		keep++;
 	}
 
-	fgl_n_links = keep;
 	fgl_unlink_links[why] += hit;
 	fgl_link_undone += hit;
 }
@@ -350,40 +356,30 @@ void fgl_unlink_range(struct lightrec_state *state, u32 first, u32 n,
 void fgl_unlink_block(struct lightrec_state *state, u32 first, u32 n,
 		      void *fn, unsigned code_size, unsigned why)
 {
-	unsigned i, keep = 0, hit = 0;
+	unsigned i = 0, hit = 0;
 	uintptr_t code = (uintptr_t)fn;
 	u32 last = first + n;
 
 	fgl_unlink_calls[why]++;
 
-	for (i = 0; i < fgl_n_links; i++) {
-		uintptr_t site = (uintptr_t)fgl_link_site[i];
+	while (i < fgl_n_links) {
+		uintptr_t site = (uintptr_t)fgl_links[i].site;
 
-		/* Living in the dying code: drop it, do not write it. */
 		if (code_size && site >= code && site < code + code_size) {
-			fgl_link_pgcnt[fgl_link_slot[i]
-					>> FGL_LINK_PAGE_SHIFT]--;
-			hit++;
-			continue;
-		}
-
-		/* Pointing at the dying code: put it back. */
-		if (fgl_link_slot[i] >= first && fgl_link_slot[i] < last) {
-			fgl_link_restore(state, fgl_link_site[i],
+			/* Living in the dying code: drop it, do not write it. */
+		} else if (fgl_links[i].slot >= first && fgl_links[i].slot < last) {
+			/* Pointing at the dying code: put it back. */
+			fgl_link_restore(state, fgl_links[i].site,
 					 fgl_link_pc[i]);
-			fgl_link_pgcnt[fgl_link_slot[i]
-					>> FGL_LINK_PAGE_SHIFT]--;
-			hit++;
+		} else {
+			i++;
 			continue;
 		}
 
-		fgl_link_site[keep] = fgl_link_site[i];
-		fgl_link_slot[keep] = fgl_link_slot[i];
-		fgl_link_pc[keep] = fgl_link_pc[i];
-		keep++;
+		fgl_link_drop(i);
+		hit++;
 	}
 
-	fgl_n_links = keep;
 	fgl_unlink_links[why] += hit;
 	fgl_link_undone += hit;
 }
@@ -571,9 +567,9 @@ static u32 fgl_link_resolve_inner(struct lightrec_state *state, u32 target,
 
 	fgl_site_inv(state, site);
 
-	fgl_link_slot[fgl_n_links] = lut_offset(target);
+	fgl_links[fgl_n_links].slot = lut_offset(target);
 	fgl_link_pc[fgl_n_links] = target;
-	fgl_link_site[fgl_n_links++] = site;
+	fgl_links[fgl_n_links++].site = site;
 	fgl_link_pgcnt[lut_offset(target) >> FGL_LINK_PAGE_SHIFT]++;
 
 	return (u32)(uintptr_t)slot;
