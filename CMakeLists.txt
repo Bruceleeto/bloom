@@ -337,7 +337,7 @@ if (WITH_SH4_SNAPSHOT)
 endif()
 
 option(WITH_CDROM_DMA "Read CD-ROM sectors using DMA" ON)
-set(WITH_CDROM_CACHE_SIZE 0 CACHE STRING "CD-ROM cache size in sectors")
+set(WITH_CDROM_CACHE_SIZE 16 CACHE STRING "CD-ROM cache size in sectors")
 
 option(WITH_SDCARD "Enable SD cards support" ON)
 if (WITH_SDCARD)

@@ -89,6 +89,10 @@ static int c11_threads_cb_wrapper(void *cb)
 #include "../frontend/libretro-rthreads.h"
 #endif
 
+#ifdef __DREAMCAST__
+#include <kos/thread.h>
+#endif
+
 #ifdef HAVE_LIBRETRO
 #include "retro_timers.h"
 #endif
@@ -182,6 +186,13 @@ static int lbacache_get(unsigned int lba, void *buf, void *sub_buf)
 static void cdra_prefetch_thread(void *unused)
 {
    u32 buf_cnt, lba, lba_to;
+
+#ifdef __DREAMCAST__
+   /* Nearly all it does is sleep until a DMA is done. It has to run at once then:
+    * the emulator never sleeps, so at the same priority each step of a read would
+    * take a whole time slice. */
+   thd_set_prio(thd_get_current(), PRIO_DEFAULT - 1);
+#endif
 
    slock_lock(acdrom.buf_lock);
    while (!acdrom.thread_exit)
