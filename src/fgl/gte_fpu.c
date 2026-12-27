@@ -462,6 +462,11 @@ void gte_fpu_reset(void)
  * array reads into xf0..xf15 as laid out) and is toggled back before anything
  * else runs.  Separate from the transform because RTPT has three vertices
  * and one matrix.
+ *
+ * The blocks that load or use XMTRX are volatile because GCC does not know
+ * about XMTRX: that is all that keeps them in order.  The memory they touch is
+ * in the constraints (vertices as bytes, since they can be in the register
+ * file), so none of them needs a "memory" clobber.
  */
 static void gte_mtx_load(const float *m, const float *t)
 {
@@ -477,8 +482,7 @@ static void gte_mtx_load(const float *m, const float *t)
 		"fmov.d	@%[t]+, xd14\n\t"
 		"fschg"
 		: [m] "+r" (m), [t] "+r" (t)
-		:
-		: "memory");
+		: "m" (*(const float (*)[12])m), "m" (*(const float (*)[4])t));
 }
 
 /* The translation column alone: xf12..xf15. */
@@ -490,8 +494,7 @@ static void gte_col_load(const float *t)
 		"fmov.d	@%[t]+, xd14\n\t"
 		"fschg"
 		: [t] "+r" (t)
-		:
-		: "memory");
+		: "m" (*(const float (*)[4])t));
 }
 
 /*
@@ -615,11 +618,11 @@ static void gte_xform_ir(psxCP2Regs *r, const s16 *v)
 		"7:	.long	0x80800000\n"	/* limB2: master | bit 23 */
 		"8:	.long	0x00400000\n"	/* limB3: bit 22, no master */
 		"9:"
-		: "=r" (flags)
-		: [r] "r" (r), [v] "r" (v)
+		: "=r" (flags), "+m" (*r)
+		: [r] "r" (r), [v] "r" (v), "m" (*(const char (*)[6])v)
 		: "r0", "r1", "r2", "r3", "r6",
 		  "fr0", "fr1", "fr2", "fr3", "fr4",
-		  "fpul", "t", "memory");
+		  "fpul", "t");
 
 	gte_flag |= flags;
 }
@@ -655,17 +658,17 @@ static void gte_xform(const s16 *v, s32 *mac)
 		"ftrc	fr2, fpul\n\t"
 		"sts	fpul, r1\n\t"
 		"mov.l	r1, @(8,%[mac])"
-		:
-		: [v] "r" (v), [mac] "r" (mac)
+		: "=m" (*(s32 (*)[3])mac)
+		: [v] "r" (v), [mac] "r" (mac), "m" (*(const char (*)[6])v)
 		: "r0", "r1", "fr0", "fr1", "fr2", "fr3",
-		  "fpul", "t", "memory");
+		  "fpul", "t");
 }
 
 /* Three floats to three truncated 32-bit results, for the commands whose
  * products are three multiplies rather than a matrix. */
 static void gte_floor3(float a, float b, float c, s32 *mac)
 {
-	__asm__ __volatile__(
+	__asm__(
 		"ftrc	%[a], fpul\n\t"
 		"sts	fpul, r1\n\t"
 		"mov.l	r1, @(0,%[mac])\n\t"
@@ -677,9 +680,9 @@ static void gte_floor3(float a, float b, float c, s32 *mac)
 		"ftrc	%[c], fpul\n\t"
 		"sts	fpul, r1\n\t"
 		"mov.l	r1, @(8,%[mac])"
-		:
+		: "=m" (*(s32 (*)[3])mac)
 		: [a] "f" (a), [b] "f" (b), [c] "f" (c), [mac] "r" (mac)
-		: "r1", "fpul", "memory");
+		: "r1", "fpul");
 }
 #else
 /*

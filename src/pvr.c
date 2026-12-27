@@ -2947,7 +2947,8 @@ fast_poly_t(const uint32_t *buf, const uint32_t cmd)
 		} else {
 			vert->argb0 = c;
 		}
-		__asm__ __volatile__("pref @%0" : : "r"(vert) : "memory");
+		__asm__ __volatile__("pref @%0"
+				     : : "r"(vert), "m"(*(const char (*)[32])vert));
 	}
 	pvr_dr_addr = sq;
 
@@ -3067,16 +3068,15 @@ sq_vertex(uint32_t sq, uint32_t argb, float x, float y, float u, float v)
 	uint32_t p = sq + 28;
 
 	__asm__ __volatile__(
-		"mov.l	%1,@-%0\n\t"
-		"fmov.s	%2,@-%0\n\t"
+		"mov.l	%2,@-%0\n\t"
 		"fmov.s	%3,@-%0\n\t"
-		"add	#-4,%0\n\t"
 		"fmov.s	%4,@-%0\n\t"
+		"add	#-4,%0\n\t"
 		"fmov.s	%5,@-%0\n\t"
+		"fmov.s	%6,@-%0\n\t"
 		"pref	@%0"
-		: "+r"(p)
-		: "r"(argb), "f"(v), "f"(u), "f"(y), "f"(x)
-		: "memory");
+		: "+r"(p), "+m"(*(char (*)[32])sq)
+		: "r"(argb), "f"(v), "f"(u), "f"(y), "f"(x));
 }
 
 __noinline
@@ -3778,7 +3778,8 @@ floor_poly_t(const uint32_t *buf, const uint32_t cmd)
 		} else {
 			vert->argb0 = c;
 		}
-		__asm__ __volatile__("pref @%0" : : "r"(vert) : "memory");
+		__asm__ __volatile__("pref @%0"
+				     : : "r"(vert), "m"(*(const char (*)[32])vert));
 	}
 	pvr_dr_addr = sq;
 }
@@ -3869,7 +3870,9 @@ static inline void cmdbuf_append(uint32_t *dst, const uint32_t *src, unsigned in
 		uint32_t v = *src++;
 
 		if (!((uintptr_t)dst & 31))
-			__asm__ volatile("movca.l %1,@%0" : : "r"(dst), "z"(v) : "memory");
+			/* The whole line is an output: its old contents are lost */
+			__asm__("movca.l %2,@%1" : "=m"(*(char (*)[32])dst)
+				: "r"(dst), "z"(v));
 		else
 			*dst = v;
 		dst++;
