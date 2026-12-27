@@ -140,9 +140,11 @@ _fgl_dispatch:
 	/* Enter below the cycle test: a zero delta on entry means "run exactly
 	 * one block" (plugin.c's fastboot stepping), not "do nothing". */
 	bra	.Lrun
-	 nop
+	 mov	r2, r0
 
-/* The loop.  state->dispatch points here; every block arrives here. */
+/* The loop.  state->dispatch points here; every block arrives here.  The path
+ * to a compiled RAM block is sixteen instructions: one cache line. */
+	.align	5
 	.globl	_fgl_dispatch_loop
 _fgl_dispatch_loop:
 	/* Published before the test so C sees the PC we stopped at. */
@@ -152,7 +154,7 @@ _fgl_dispatch_loop:
 	cmp/pl	r14				/* T = (delta > 0) */
 	bf	.Lservice
 
-.Lrun:
+.Lrun:					/* r0 = r2 = the PC */
 
 #if FGL_BLOCK_COUNT
 	/* Counts arrivals here; a patched link never reaches this label. */
@@ -203,27 +205,22 @@ _fgl_dispatch_loop:
 #endif
 #endif
 
-	/* Guest PC to block-table byte offset, branchless:
-	 *   (kpc & 0x1fffff) | ((kpc >> 7) & 0x200000)
-	 * agrees with lightrec's lut_offset() for both RAM and BIOS. */
-	mov	r2, r1
-	mov.l	.Lkuseg, r0
-	and	r0, r1				/* kpc */
+#if FGL_BLOCK_COUNT || FGL_DEBUG_RING || FGL_DEBUG_CP
+	mov	r2, r0
+#endif
 
-	mov	r1, r2
-	shlr8	r2
-	shll	r2
-	mov.l	.Lbiosbit, r0
-	and	r0, r2				/* 0, or 0x200000 for BIOS */
-
-	mov.l	.Lrammask, r0
-	and	r0, r1
-	or	r2, r1				/* byte offset into the table */
-
+	/* Guest PC to block-table byte offset:
+	 *   (pc & 0x1fffff), plus 0x200000 for BIOS (bit 28)
+	 * agrees with lightrec's lut_offset() for both. */
+	shll2	r0
+	mov.l	.Lrammask, r1
+	shll	r0
+	cmp/pz	r0
+	and	r2, r1
+	bf	.Lbios
+.Llookup:
 	mov.l	@(FGL_AT_LUT * 4, gbr), r0
-	mov	r0, r2
-	mov	r1, r0
-	mov.l	@(r0, r2), r1			/* the slot */
+	mov.l	@(r0, r1), r1			/* the slot */
 
 	/* A null slot means not compiled. */
 	tst	r1, r1
@@ -231,6 +228,11 @@ _fgl_dispatch_loop:
 
 	jmp	@r1
 	 nop
+
+.Lbios:
+	mov.l	.Lbiosbit, r0
+	bra	.Llookup
+	 or	r0, r1
 
 /* Not compiled: ask C.  Also an address: the threaded compiler seeds slots
  * with state->get_next_block to mean "seen, not compiled", and the loop
@@ -531,7 +533,6 @@ _fgl_link_stub:
 #if FGL_DEBUG_CP
 .Lcheckpoint:	.long	_fgl_checkpoint
 #endif
-.Lkuseg:	.long	0x1fffffff
 .Lrammask:	.long	0x001fffff
 .Lbiosbit:	.long	0x00200000
 /* Labelled so a host harness can patch it. */
