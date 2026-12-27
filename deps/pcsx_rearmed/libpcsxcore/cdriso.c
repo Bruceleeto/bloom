@@ -181,7 +181,13 @@ static off_t get_size(FILE *f)
 // (newlib mallocs a buffer of given size and glibc ignores size and uses it's own).
 static void set_static_stdio_buffer(FILE *f)
 {
-#if !defined(fopen) // no stdio redirect
+#ifdef __DREAMCAST__
+	// newlib turns its seek optimisation off when it is given a buffer, so each
+	// sector read would fill (copy) all of it again. The FAT driver has a cache
+	// of its own: read straight from that.
+	if (f && setvbuf(f, NULL, _IONBF, 0))
+		SysPrintf("cdriso: setvbuf %d\n", errno);
+#elif !defined(fopen) // no stdio redirect
 	static char buf[16 * 1024];
 	if (f) {
 		int r;
