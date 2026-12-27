@@ -32,6 +32,15 @@ file(GENERATE OUTPUT revision.h CONTENT "#define REV \"${BLOOM_VERSION}\"\n")
 
 option(WITH_GDB "Enable support for GDB" OFF)
 
+# This pass of GCC 17 (experimental) breaks gte_gpf() in src/fgl/gte_fpu.c, which then
+# crashes. The link does the LTO code generation, so it needs the flag too.
+include(CheckCCompilerFlag)
+check_c_compiler_flag(-mno-ams-postra HAVE_NO_AMS_POSTRA)
+if (HAVE_NO_AMS_POSTRA)
+	add_compile_options(-mno-ams-postra)
+	add_link_options(-mno-ams-postra)
+endif()
+
 find_library(PARALLAX_LIBRARIES parallax REQUIRED)
 add_library(parallax STATIC IMPORTED)
 set_target_properties(parallax PROPERTIES
