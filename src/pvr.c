@@ -3803,6 +3803,52 @@ static inline bool fast_poly(const uint32_t *buf, uint32_t cmd)
 	return fast_poly_c(buf, cmd);
 }
 
+/* A textured, opaque rectangle is a quad with one colour: hand it to the fast path
+ * as the GP0 2c/2d packet that draws the same thing. */
+__noinline
+static bool fast_sprite(const uint32_t *buf, uint32_t cmd)
+{
+	uint32_t q[9], uv, page;
+	unsigned int w, h, x, y;
+
+	switch ((cmd >> 3) & 0x3) {
+	case 0:
+		w = buf[3] & 0xffff;
+		h = buf[3] >> 16;
+		break;
+	case 1:
+		w = h = 1;
+		break;
+	case 2:
+		w = h = 8;
+		break;
+	default:
+		w = h = 16;
+		break;
+	}
+
+	uv = buf[2] & 0xffff;
+	if ((uv & 0xff) + w > 0xff || (uv >> 8) + h > 0xff)
+		return false;	/* a packet's coordinates stop at 255 */
+
+	page = pvr.page_y * 16 + pvr.page_x + ((uint32_t)pvr.settings.bpp << 7);
+	x = buf[1] & 0xffff;
+	y = buf[1] >> 16;
+
+	cmd = 0x2c | (cmd & 0x01);
+	q[0] = (buf[0] & 0xffffff) | (cmd << 24);
+	q[1] = buf[1];
+	q[2] = buf[2];
+	q[3] = ((x + w) & 0xffff) | (y << 16);
+	q[4] = (uv + w) | (page << 16);
+	q[5] = x | ((y + h) << 16);
+	q[6] = uv + (h << 8);
+	q[7] = ((x + w) & 0xffff) | ((y + h) << 16);
+	q[8] = uv + w + (h << 8);
+
+	return fast_tex_asm(q, cmd);
+}
+
 /* One GP0 command, in list order. Called from process_gpu_commands() for
  * anything queued in cmdbuf, and straight from do_cmd_list() (DIRECT_GP0). */
 __pvr
@@ -4074,6 +4120,10 @@ process_gpu_command(const union PacketBuffer *pbuffer, uint32_t cmd,
 		 * mode they would all be flat quads and they are not
 		 * what this measures. */
 		if (PVR_UNTEX_ONLY)
+			break;
+
+		if (FAST_POLY && FAST_TEX && textured && !semi_trans
+		    && fast_sprite(pbuffer->U4, cmd))
 			break;
 
 		bool bright = false;
