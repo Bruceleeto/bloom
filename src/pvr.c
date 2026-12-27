@@ -1827,7 +1827,9 @@ static void pvr_avoid_tile_clip_glitch(void)
 
 	/* Changing the tile clipping area causes the poly submitted previously
 	 * to render incorrectly. Avoid graphical glitches by submitting a dummy
-	 * invisible polygon before changing the clipping settings. */
+	 * invisible polygon before changing the clipping settings.
+	 * One is not enough: the KallistiOS Handbook (2.4.9.1, GFX-ERR-018) asks
+	 * for more than one. */
 
 	/* This is also needed when switching between polygons with different
 	 * values for m0.clip_mode. */
@@ -1839,9 +1841,9 @@ static void pvr_avoid_tile_clip_glitch(void)
 	sq_hdr->m0 = m0;
 	pvr_dr_commit(sq_hdr);
 
-	for (i = 0; i < 3; i++) {
+	for (i = 0; i < 2 * 3; i++) {
 		vert = pvr_dr_target();
-		vert->flags = (i == 2) ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
+		vert->flags = (i % 3 == 2) ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
 		pvr_dr_commit(vert);
 	}
 }
