@@ -84,6 +84,7 @@
 #define BLOCK_IS_MEMSET		BIT(4)
 #define BLOCK_NO_OPCODE_LIST	BIT(5)
 #define BLOCK_PRELOAD_PC	BIT(6)
+#define BLOCK_IS_VSYNC_WAIT	BIT(7)
 
 #define RAM_SIZE	0x200000
 #define BIOS_SIZE	0x80000
@@ -188,6 +189,7 @@ struct lightrec_state {
 	void (*interpreter_func)(void);
 	void (*ds_check_func)(void);
 	void (*memset_func)(void);
+	void (*vsync_wait_func)(void);
 	void (*get_next_block)(void);
 	void (*fast_eob)(void);
 	struct lightrec_ops ops;

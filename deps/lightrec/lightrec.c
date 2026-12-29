@@ -763,6 +763,12 @@ static void * get_next_block_func(struct lightrec_state *state, u32 pc)
 			break;
 		}
 
+		if (OPT_SKIP_VSYNC_WAIT &&
+		    block_has_flag(block, BLOCK_IS_VSYNC_WAIT)) {
+			func = state->vsync_wait_func;
+			break;
+		}
+
 		should_recompile = block_has_flag(block, BLOCK_SHOULD_RECOMPILE) &&
 			!block_has_flag(block, BLOCK_NEVER_COMPILE) &&
 			!block_has_flag(block, BLOCK_IS_DEAD);
@@ -968,6 +974,104 @@ static u32 lightrec_memset(struct lightrec_state *state)
 	return 8 + 5 * (length  + 3 / 4);
 }
 
+/* Check that 'pc' is the second half of the VSync wait loop that starts at
+ * 'loop_pc', and that the value in a0 was not reached yet:
+ *
+ *	lui	v0,%hi(vblanks)
+ *	lw	v0,%lo(vblanks)(v0)
+ *	nop
+ *	sltu	v0,v0,a0
+ *	bne	v0,zero, <loop_pc>
+ *	nop
+ */
+static bool lightrec_vsync_is_waiting(struct lightrec_state *state, u32 pc,
+				      u32 loop_pc, const u32 *counter)
+{
+	const struct lightrec_mem_map *map;
+	void *host;
+	u32 addr;
+
+	if (kunseg(pc) >= RAM_SIZE - 6 * 4)
+		return false;
+
+	map = lightrec_get_map(state, &host, kunseg(pc));
+	const u32 *code = host;
+
+	if ((LE32TOH(code[0]) >> 16) != 0x3c02
+	    || (LE32TOH(code[1]) >> 16) != 0x8c42
+	    || code[2]
+	    || LE32TOH(code[3]) != 0x0044102a
+	    || (LE32TOH(code[4]) >> 16) != 0x1440
+	    || code[5]
+	    || pc + 20 + ((s32)(s16)LE32TOH(code[4]) << 2) != loop_pc)
+		return false;
+
+	addr = (LE32TOH(code[0]) << 16) + (s16)LE32TOH(code[1]);
+
+	/* The value can only be changed by an interrupt if it is in RAM */
+	if (lightrec_get_map(state, &host, kunseg(addr)) != map
+	    || (addr & 3) || host == counter)
+		return false;
+
+	return LE32TOH(*(const u32 *)host) < state->regs.gpr[4];
+}
+
+static u32 lightrec_vsync_wait(struct lightrec_state *state)
+{
+	u32 *gpr = state->regs.gpr, pc = state->curr_pc;
+	u32 addr = kunseg(gpr[29] + 16);
+	u32 cycles_per_loop = 14 * state->cycles_per_op;
+	const struct lightrec_mem_map *map;
+	u32 count, loops, max_loops, next_pc;
+	s32 cycles;
+	void *host;
+
+	map = lightrec_get_map(state, &host, addr);
+	if (!map || map->ops || (addr & 3)) {
+		pr_err("Invalid stack address in VSync wait loop\n");
+		lightrec_set_exit_flags(state, LIGHTREC_EXIT_SEGFAULT);
+		return pc;
+	}
+
+	next_pc = pc + 28 + ((s32)(s16)lightrec_read_opcode(state, pc + 24).i.imm << 2);
+	count = LE32TOH(*(u32 *)host);
+
+	if (lightrec_vsync_is_waiting(state, next_pc, pc, host)) {
+		/* Nothing can change until the next event: skip all the loops
+		 * until then, or until the last one before the timeout. */
+		cycles = state->target_cycle - state->current_cycle;
+		loops = 1;
+		if (cycles > (s32)cycles_per_loop)
+			loops = (cycles + cycles_per_loop - 1) / cycles_per_loop;
+
+		max_loops = count - gpr[3] - 1;
+		if (loops <= max_loops)
+			next_pc = pc;
+		else
+			loops = max_loops;
+
+		count -= loops;
+		state->current_cycle += loops * cycles_per_loop;
+		gpr[2] = 1;
+	}
+
+	if (next_pc != pc) {
+		/* Run the first half of the loop */
+		gpr[2] = --count;
+		state->current_cycle += 8 * state->cycles_per_op;
+
+		if (count == gpr[3])
+			next_pc = pc + 32;
+	}
+
+	*(u32 *)host = HTOLE32(count);
+
+	if (!(state->opt_flags & LIGHTREC_OPT_INV_DMA_ONLY))
+		lightrec_invalidate_map(state, map, addr, 4);
+
+	return next_pc;
+}
+
 static u32 lightrec_check_load_delay(struct lightrec_state *state, u32 pc, u8 reg)
 {
 	struct block *block;
@@ -1021,7 +1125,7 @@ static struct block * generate_dispatcher(struct lightrec_state *state)
 	jit_state_t *_jit;
 	jit_node_t *to_end, *to_loop, *to_slow_path, *loop, *loop2,
 		   *to_c, *to_check_cop, *write_reg,
-		   *addr, *addr2, *addr3, *addr4, *addr5, *addr6,
+		   *addr, *addr2, *addr3, *addr4, *addr5, *addr6, *addr7,
 		   *c_wrapper;
 	unsigned int i;
 	int sp;
@@ -1167,6 +1271,24 @@ static struct block * generate_dispatcher(struct lightrec_state *state)
 		jit_ldxi_ui(JIT_V0, LIGHTREC_REG_STATE, lightrec_offset(regs.gpr[31]));
 
 		jit_subr(LIGHTREC_REG_CYCLE, JIT_V1, LIGHTREC_REG_CYCLE);
+
+		jit_patch_at(jit_b(), loop2);
+	}
+
+	if (OPT_SKIP_VSYNC_WAIT) {
+		/* The code LUT will be set to this address for blocks that are
+		 * the start of a VSync wait loop */
+		addr7 = jit_indirect();
+
+		update_cycle_counter_before_c(_jit);
+
+		jit_prepare();
+		jit_pushargr(LIGHTREC_REG_STATE);
+		jit_finishi(lightrec_vsync_wait);
+
+		jit_retval(JIT_V0);
+
+		update_cycle_counter_after_c(_jit);
 
 		jit_patch_at(jit_b(), loop2);
 	}
@@ -1317,6 +1439,8 @@ static struct block * generate_dispatcher(struct lightrec_state *state)
 		state->ds_check_func = jit_address(addr5);
 	if (OPT_REPLACE_MEMSET)
 		state->memset_func = jit_address(addr3);
+	if (OPT_SKIP_VSYNC_WAIT)
+		state->vsync_wait_func = jit_address(addr7);
 	state->fast_eob = jit_address(addr6);
 	state->get_next_block = jit_address(addr);
 
@@ -1471,6 +1595,8 @@ static struct block * lightrec_precompile_block(struct lightrec_state *state,
 
 	if (OPT_REPLACE_MEMSET && block_has_flag(block, BLOCK_IS_MEMSET))
 		addr = state->memset_func;
+	else if (OPT_SKIP_VSYNC_WAIT && block_has_flag(block, BLOCK_IS_VSYNC_WAIT))
+		addr = state->vsync_wait_func;
 	else
 		addr = state->get_next_block;
 	lut_write(state, lut_offset(pc), addr);

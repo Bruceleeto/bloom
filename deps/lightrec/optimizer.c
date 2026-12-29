@@ -2394,6 +2394,45 @@ static const u32 memset_code[] = {
 	0x00000000,	// nop
 };
 
+/* First half of the loop in the PSX SDK's VSync() that waits for the VBlank
+ * counter to reach the value in a0, with a timeout. */
+static const u32 vsync_wait_code[] = {
+	0x8fa20010,	// lw		v0,16(sp)
+	0x00000000,	// nop
+	0x2442ffff,	// addiu	v0,v0,-1
+	0xafa20010,	// sw		v0,16(sp)
+	0x8fa20010,	// lw		v0,16(sp)
+	0x00000000,	// nop
+	0x14430000,	// bne		v0,v1, <second half>
+	0x00000000,	// nop
+};
+
+static int lightrec_detect_vsync_wait(struct lightrec_state *state, struct block *block)
+{
+	unsigned int i;
+	u32 opcode;
+
+	if (block->nb_ops < ARRAY_SIZE(vsync_wait_code))
+		return 0;
+
+	for (i = 0; i < ARRAY_SIZE(vsync_wait_code); i++) {
+		opcode = block->opcode_list[i].c.opcode;
+
+		/* The offset of the branch varies */
+		if (i == 6)
+			opcode &= 0xffff0000;
+
+		if (opcode != vsync_wait_code[i])
+			return 0;
+	}
+
+	pr_debug("Block at "PC_FMT" is a VSync wait loop\n", block->pc);
+	block_set_flags(block, BLOCK_IS_VSYNC_WAIT | BLOCK_NEVER_COMPILE);
+
+	/* Return non-zero to skip other optimizers. */
+	return 1;
+}
+
 static int lightrec_replace_memset(struct lightrec_state *state, struct block *block)
 {
 	unsigned int i;
@@ -2482,6 +2521,7 @@ static int lightrec_test_preload_pc(struct lightrec_state *state, struct block *
 static int (*lightrec_optimizers[])(struct lightrec_state *state, struct block *) = {
 	IF_OPT(OPT_REMOVE_DIV_BY_ZERO_SEQ, &lightrec_remove_div_by_zero_check_sequence),
 	IF_OPT(OPT_REPLACE_MEMSET, &lightrec_replace_memset),
+	IF_OPT(OPT_SKIP_VSYNC_WAIT, &lightrec_detect_vsync_wait),
 	IF_OPT(OPT_DETECT_IMPOSSIBLE_BRANCHES, &lightrec_detect_impossible_branches),
 	IF_OPT(OPT_HANDLE_LOAD_DELAYS, &lightrec_handle_load_delays),
 	IF_OPT(OPT_HANDLE_LOAD_DELAYS, &lightrec_swap_load_delays),
