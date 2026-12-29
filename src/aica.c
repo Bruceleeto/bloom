@@ -3,143 +3,1410 @@
  * SPU emulation using the AICA
  *
  * Copyright (C) 2024 Paul Cercueil <paul@crapouillou.net>
+ *
+ * The AICA plays the 24 voices, with two of its channels for each: one for the
+ * left side and one for the right. The ADPCM is decoded once, when the game
+ * writes it to the sound RAM, to 16-bit samples in the AICA's RAM, at a place
+ * that only depends on the address in the PSX sound RAM.
+ *
+ * The position and the envelope of each voice are also followed here, in
+ * emulated time, as games can read the envelope and ask for an interrupt when
+ * a voice reaches a given address.
+ *
+ * The ARM isn't used, it's left in an endless loop. The 2 MiB of the AICA's RAM
+ * are used as follows:
+ *   0x00000	the ARM's endless loop
+ *   0x40000	samples
+ *
+ * Not handled: reverb, frequency modulation, volume sweeps, the capture
+ * buffers, CD audio.
  */
 
+#include <arch/timer.h>
 #include <dc/g2bus.h>
-#include <dc/sound/sound.h>
 #include <dc/spu.h>
 
+#include <math.h>
 #include <psemu_plugin_defs.h>
-#include <stdlib.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <string.h>
 
-#define H_SPUirqAddr     0x0da4
-#define H_SPUaddr        0x0da6
-#define H_SPUdata        0x0da8
-#define H_SPUctrl        0x0daa
-#define H_SPUstat        0x0dae
-#define H_SPUon1         0x0d88
-#define H_SPUon2         0x0d8a
-#define H_SPUoff1        0x0d8c
-#define H_SPUoff2        0x0d8e
-#define H_CDLeft         0x0db0
-#define H_CDRight        0x0db2
+#define H_SPUmvolL	0x0d80
+#define H_SPUmvolR	0x0d82
+#define H_SPUon1	0x0d88
+#define H_SPUon2	0x0d8a
+#define H_SPUoff1	0x0d8c
+#define H_SPUoff2	0x0d8e
+#define H_Noise1	0x0d94
+#define H_Noise2	0x0d96
+#define H_SPUirqAddr	0x0da4
+#define H_SPUaddr	0x0da6
+#define H_SPUdata	0x0da8
+#define H_SPUctrl	0x0daa
+#define H_SPUstat	0x0dae
+#define H_CDLeft	0x0db0
+#define H_CDRight	0x0db2
+#define H_SPUcmvolL	0x0db8
 
-typedef uint32_t aram_addr_t;
+#define CTRL_ON		0x8000
+#define CTRL_UNMUTE	0x4000
+#define CTRL_IRQ	0x0040
+#define STAT_IRQ	0x0040
 
+#define NUM_VOICES	24
+
+/* Pairs of AICA channels. There are more than voices, so that a voice can
+ * start again on another pair in the same instant its old one is stopped. */
+#define NUM_PAIRS	30
+
+/* A channel that never plays, to write CTRL_KEYEX to. Writing it to another
+ * one would also set its key-on bit, which the AICA clears by itself when a
+ * sample ends. */
+#define KEY_CHN		63
+
+#define CYCLES_PER_SAMPLE 768
+#define SAMPLES_PER_FRAME (44100 / 50)
+
+/* How often the volumes are updated while an envelope is moving */
+#define UPDATE_SAMPLES	176
+
+#define RAM_SIZE	0x80000
+#define BLOCK_SIZE	16
+#define BLOCK_SAMPLES	28
+#define BLOCK_BYTES	(BLOCK_SAMPLES * 2)
+#define NUM_BLOCKS	(RAM_SIZE / BLOCK_SIZE)
+
+/* The capture buffers are at the start of the RAM; no samples there. The
+ * space in the AICA's RAM is used for the noise. */
+#define FIRST_BLOCK	(0x1000 / BLOCK_SIZE)
+#define NOISE_SAMPLES	(FIRST_BLOCK * BLOCK_SAMPLES)
+
+#define BLOCK_END	0x1
+#define BLOCK_REPEAT	0x2
+#define BLOCK_LOOP	0x4
+
+/* Positions are counted in samples from the start of the RAM, with the
+ * fraction in the low 12 bits. */
+#define POS_SHIFT	12
+
+/* The AICA's positions are 16-bit */
+#define HW_MAX_SAMPLES	0xffff
+
+/* ARM instruction that jumps to itself */
+#define ARM_LOOP	0xeafffffe
+
+/* AICA RAM */
+#define SAMPLES_MEM	0x40000
+
+/* AICA registers */
+#define AICA_REGS	0xa0700000
+#define AICA_MONITOR	(AICA_REGS + 0x280c)
+#define AICA_POSITION	(AICA_REGS + 0x2814)
+#define CHN_CTRL	0x00
+#define CHN_ADDR	0x04
+#define CHN_LOOP_START	0x08
+#define CHN_LOOP_END	0x0c
+#define CHN_ENV1	0x10
+#define CHN_ENV2	0x14
+#define CHN_PITCH	0x18
+#define CHN_LFO		0x1c
+#define CHN_DSP		0x20
+#define CHN_PAN		0x24
+#define CHN_LEVEL	0x28
+#define CTRL_KEYEX	0x8000
+#define CTRL_KEYON	0x4000
+#define CTRL_LOOP	0x0200
+
+/* Volumes are handled as attenuations, 128 steps for a factor of two. That is
+ * eight times finer than the AICA's. */
+#define ATT_OCTAVE	128
+#define ATT_SILENT	0x4000
+#define LEVEL_SILENT	0xff
+#define LEVEL_UNKNOWN	0x100
+
+enum adsr_state {
+	ADSR_ATTACK,
+	ADSR_DECAY,
+	ADSR_SUSTAIN,
+	ADSR_RELEASE,
+};
+
+struct adsr {
+	enum adsr_state state;
+	uint16_t lo, hi;	/* the two registers */
+	int vol;
+	unsigned int counter;
+};
+
+/* What plays from a given block, until the first block with the end flag */
+struct segment {
+	uint32_t end;		/* in samples */
+	uint32_t loop;		/* in samples */
+	bool repeat;
+};
+
+struct voice {
+	/* Emulated state */
+	bool running;		/* the position is valid */
+	bool audible;
+	bool ignore_loop;	/* the game did set the loop address itself */
+	uint16_t pitch;
+	uint32_t cycles;	/* time of the position and envelope */
+	uint32_t pos;
+	uint32_t loop_addr;
+	struct segment seg;
+	struct adsr adsr;
+	unsigned int att[2];
+
+	/* What the AICA is doing */
+	struct pair *pair;
+	bool hw_loop;
+	bool hw_restart;
+	uint32_t hw_start, hw_loop_start, hw_end;
+};
+
+/* Two AICA channels, and what was last written to them */
+struct pair {
+	uint8_t chn;
+	uint8_t draining;	/* frames left before it's stopped */
+	uint16_t ctrl;
+	uint16_t pitch;
+	uint16_t level[2];
+};
+
+static struct voice voices[NUM_VOICES];
+static struct pair pairs[NUM_PAIRS];
+
+/* The free pairs, the one stopped the longest ago first. The last ones, from
+ * free_ready, are not stopped yet: that takes a write with CTRL_KEYEX. */
+static struct pair *free_pairs[NUM_PAIRS];
+static unsigned int free_count, free_ready;
+
+static uint8_t spu_ram[RAM_SIZE] __attribute__((aligned(32)));
 static uint16_t spu_regs[0x200];
-static aram_addr_t spu_mem;
+static uint32_t end_flags[NUM_BLOCKS / 32], loop_flags[NUM_BLOCKS / 32];
 
-static uint16_t adsr_dummy_vol;
-static uint16_t spu_ctrl, spu_stat, spu_irq;
-static uint32_t spu_addr;
+static uint16_t spu_ctrl, spu_stat;
+static uint32_t spu_addr, irq_addr;
+static uint32_t noise_mask;
+static unsigned int master_att[2];
+
+/* Blocks written through the data register, but not decoded yet */
+static unsigned int dirty_first, dirty_end;
+
+/* The last two samples decoded, and the block that follows */
+static int hist_1, hist_2;
+static unsigned int hist_block;
+
+static uint32_t time_cycles, dma_end_cycles, keyon_cycles, event_cycles;
+static bool dma_active, event_pending;
+static unsigned int capture_pos;
+
+static uint8_t att_lut[64];
 
 static void (*cdda_cb)(short, short);
+static void (*irq_cb)(int);
+static void (*schedule_cb)(unsigned int);
 
-static inline void * aram_addr_to_host(aram_addr_t addr)
+static inline unsigned int min_u(unsigned int a, unsigned int b)
 {
-	return (void *)(addr + SPU_RAM_UNCACHED_BASE);
+	return a < b ? a : b;
 }
 
-static void aram_copy(char *dst, const char *src, size_t size)
+static inline uint32_t sample_to_aica(uint32_t sample)
 {
-    uint32_t cnt = 0;
-    g2_ctx_t ctx;
-
-    ctx = g2_lock();
-
-    for (; size; size--) {
-        /* Fifo wait if necessary */
-        if (!(cnt % 8))
-            g2_fifo_wait();
-
-        *dst++ = *src++;
-        cnt++;
-    }
-
-    g2_unlock(ctx);
+	return SAMPLES_MEM + sample * 2;
 }
 
-static void aram_read(void *dst, aram_addr_t addr, size_t size)
+static unsigned int attenuation(unsigned int vol, unsigned int bits)
 {
-    const char *src = (const char *)aram_addr_to_host(addr);
+	unsigned int msb;
 
-    aram_copy((char *)dst, src, size);
+	if (!vol)
+		return ATT_SILENT;
+
+	msb = 31 - __builtin_clz(vol);
+
+	return (bits - 1 - msb) * ATT_OCTAVE
+		+ att_lut[((vol << 6) >> msb) & 0x3f];
 }
 
-static void aram_write(aram_addr_t addr, const void *src, size_t size)
-{
-    char *dst = (char *)aram_addr_to_host(addr);
+/* Interrupts */
 
-    aram_copy(dst, (const char *)src, size);
+static bool irq_enabled(void)
+{
+	return (spu_ctrl & (CTRL_ON | CTRL_IRQ)) == (CTRL_ON | CTRL_IRQ);
 }
 
-long SPUinit(void)
+static void do_irq(int cycles_after)
 {
-	snd_init();
-	spu_mem = snd_mem_malloc(512 * 1024);
-
-	return 0;
+	if (irq_enabled() && !(spu_stat & STAT_IRQ)) {
+		spu_stat |= STAT_IRQ;
+		if (irq_cb)
+			irq_cb(cycles_after);
+	}
 }
 
-long SPUshutdown(void)
+/* Ask for SPUasync() to be called after a number of samples */
+static void schedule(uint32_t cycles, unsigned int samples)
 {
-	snd_mem_free(spu_mem);
-	snd_shutdown();
+	uint32_t when = cycles + samples * CYCLES_PER_SAMPLE;
 
-	return 0;
+	if (event_pending && (int32_t)(when - event_cycles) >= 0)
+		return;
+
+	event_pending = true;
+	event_cycles = when;
+
+	if (schedule_cb)
+		schedule_cb(samples * CYCLES_PER_SAMPLE);
 }
 
-long SPUopen(void)
-{
-	spu_addr = 0xffffffff;
-	spu_irq = 0;
+/* Envelopes */
 
-	return 0;
+/* The next change of the envelope: what is added, and every how many samples */
+struct adsr_rate {
+	int step;
+	unsigned int shift;
+	bool exp;		/* the step is relative to the volume */
+};
+
+/* Returns false if the envelope doesn't move */
+static bool adsr_get_rate(const struct adsr *adsr, struct adsr_rate *rate)
+{
+	unsigned int val;
+	bool down = true, exp = true;
+
+	/* The rates have four steps for a factor of two, except the ones of
+	 * the decay and release which only have one. */
+	switch (adsr->state) {
+	case ADSR_ATTACK:
+		val = (adsr->lo >> 8) & 0x7f;
+		exp = adsr->lo & 0x8000;
+		down = false;
+		if (val == 0x7f)
+			return false;
+		break;
+	case ADSR_DECAY:
+		val = ((adsr->lo >> 4) & 0xf) << 2;
+		break;
+	case ADSR_SUSTAIN:
+		val = (adsr->hi >> 6) & 0x7f;
+		exp = adsr->hi & 0x8000;
+		down = adsr->hi & 0x4000;
+		if (val == 0x7f || (down ? !adsr->vol : adsr->vol == 0x7fff))
+			return false;
+		break;
+	default:
+		val = (adsr->hi & 0x1f) << 2;
+		exp = adsr->hi & 0x20;
+		if (val == 0x7c)
+			return false;
+		break;
+	}
+
+	rate->step = 7 - (val & 3);
+	if (down)
+		rate->step = ~rate->step;
+
+	val >>= 2;
+	rate->shift = 0;
+	if (val < 11)
+		rate->step *= 1 << (11 - val);
+	else
+		rate->shift = val - 11;
+
+	/* Going up, "exponential" means four times slower near the top */
+	if (exp && !down && adsr->vol >= 0x6000)
+		rate->shift += 2;
+	rate->shift = min_u(rate->shift, 15);
+	rate->exp = exp && down;
+
+	return true;
 }
 
-long SPUclose(void)
+/* Advance the envelope. Returns false once the voice has faded out. */
+static bool adsr_run(struct adsr *adsr, unsigned int samples)
 {
-	return 0;
+	unsigned int inc, left, nb, max;
+	struct adsr_rate rate;
+	int vol, limit;
+
+	while (samples) {
+		if (adsr->state == ADSR_RELEASE && !adsr->vol)
+			return false;
+		if (!adsr_get_rate(adsr, &rate))
+			break;
+
+		inc = 0x8000 >> rate.shift;
+		left = (0x8000 - adsr->counter + inc - 1) >> (15 - rate.shift);
+
+		if (samples < left) {
+			adsr->counter += samples * inc;
+			break;
+		}
+
+		adsr->counter = 0;
+		vol = adsr->vol;
+		max = 1 + ((samples - left) >> rate.shift);
+
+		if (rate.exp) {
+			limit = 1;
+			if (adsr->state == ADSR_DECAY)
+				limit = ((adsr->lo & 0xf) + 1) << 11;
+
+			for (nb = 0; nb < max; ) {
+				vol += (rate.step * vol) >> 15;
+				nb++;
+				if (vol < limit)
+					break;
+			}
+		} else if (rate.step < 0) {
+			nb = min_u(max, (vol - rate.step - 1) / -rate.step);
+			vol += (int)nb * rate.step;
+		} else {
+			limit = vol < 0x6000 ? 0x6000 : 0x7fff;
+			nb = min_u(max, (limit - vol + rate.step - 1) / rate.step);
+			vol += (int)nb * rate.step;
+		}
+
+		samples -= left + ((nb - 1) << rate.shift);
+
+		if (vol < 0)
+			vol = 0;
+		else if (vol > 0x7fff)
+			vol = 0x7fff;
+		adsr->vol = vol;
+
+		if (adsr->state == ADSR_ATTACK && vol == 0x7fff)
+			adsr->state = ADSR_DECAY;
+		else if (adsr->state == ADSR_DECAY
+			 && vol < ((adsr->lo & 0xf) + 1) << 11)
+			adsr->state = ADSR_SUSTAIN;
+	}
+
+	return adsr->state != ADSR_RELEASE || adsr->vol;
+}
+
+/* ADPCM */
+
+static void decode_block(int16_t *dst, const uint8_t *src)
+{
+	static const int8_t f[16][2] = {
+		{ 0, 0 }, { 60, 0 }, { 115, -52 }, { 98, -55 }, { 122, -60 },
+	};
+	unsigned int i, shift = 16 + (src[0] & 0xf);
+	int f1 = f[src[0] >> 4][0], f2 = f[src[0] >> 4][1];
+	int s1 = hist_1, s2 = hist_2, sample;
+	uint32_t bits = 0;
+
+	for (i = 0; i < BLOCK_SAMPLES; i++) {
+		if (!(i & 1))
+			bits = src[2 + i / 2];
+
+		sample = (int32_t)(bits << 28) >> shift;
+		bits >>= 4;
+
+		sample += ((s1 * f1) >> 6) + ((s2 * f2) >> 6);
+		if (sample > 32767)
+			sample = 32767;
+		else if (sample < -32768)
+			sample = -32768;
+
+		s2 = s1;
+		s1 = sample;
+		dst[i] = sample;
+	}
+
+	hist_1 = s1;
+	hist_2 = s2;
+}
+
+/* Get the two samples that come before a block */
+static void load_history(unsigned int block)
+{
+	const struct voice *v;
+	unsigned int prev = block - 1;
+	uint32_t val;
+
+	/* When a playing voice loops to this block, what comes before is the
+	 * end of the loop. Games that stream do that. */
+	for (v = voices; v < &voices[NUM_VOICES]; v++) {
+		if (v->audible && v->seg.repeat
+		    && v->seg.loop == block * BLOCK_SAMPLES) {
+			prev = v->seg.end / BLOCK_SAMPLES - 1;
+			break;
+		}
+	}
+
+	if (v == &voices[NUM_VOICES]) {
+		if (block == hist_block)
+			return;
+
+		if (block == FIRST_BLOCK
+		    || (spu_ram[prev * BLOCK_SIZE + 1] & BLOCK_END)) {
+			hist_1 = hist_2 = 0;
+			return;
+		}
+	}
+
+	val = g2_read_32(SPU_RAM_UNCACHED_BASE
+			 + sample_to_aica(prev * BLOCK_SAMPLES + 26));
+	hist_1 = (int16_t)(val >> 16);
+	hist_2 = (int16_t)val;
+}
+
+static void decode_blocks(unsigned int block, unsigned int end)
+{
+	static int16_t buf[32 * BLOCK_SAMPLES] __attribute__((aligned(32)));
+	unsigned int i, nb;
+	uint32_t bit, dst;
+	const uint8_t *src;
+
+	if (block < FIRST_BLOCK)
+		block = FIRST_BLOCK;
+	if (block >= end)
+		return;
+
+	load_history(block);
+
+	while (block < end) {
+		/* Four blocks are a multiple of 32 bytes. Get aligned to that
+		 * first, for the store queues. */
+		nb = min_u(end - block, (block & 3) ? 4 - (block & 3) : 32);
+
+		for (i = 0; i < nb; i++) {
+			src = &spu_ram[(block + i) * BLOCK_SIZE];
+			bit = 1u << ((block + i) & 31);
+
+			decode_block(&buf[i * BLOCK_SAMPLES], src);
+
+			if (src[1] & BLOCK_LOOP)
+				loop_flags[(block + i) / 32] |= bit;
+			else
+				loop_flags[(block + i) / 32] &= ~bit;
+
+			if (src[1] & BLOCK_END) {
+				end_flags[(block + i) / 32] |= bit;
+
+				/* The next block starts another sample */
+				hist_1 = hist_2 = 0;
+			} else {
+				end_flags[(block + i) / 32] &= ~bit;
+			}
+		}
+
+		dst = sample_to_aica(block * BLOCK_SAMPLES);
+		if (dst & 31)
+			spu_memload(dst, buf, nb * BLOCK_BYTES);
+		else
+			spu_memload_sq(dst, buf, nb * BLOCK_BYTES);
+
+		block += nb;
+	}
+
+	hist_block = end;
+}
+
+/* Find the end and the loop point of what plays from a given block */
+static void find_segment(struct segment *seg, unsigned int block,
+			 uint32_t *loop_addr, bool ignore_loop)
+{
+	unsigned int word = block / 32, end;
+	uint32_t bits = end_flags[word] & (~0u << (block & 31));
+
+	while (!bits && ++word < NUM_BLOCKS / 32)
+		bits = end_flags[word];
+
+	if (bits)
+		end = word * 32 + __builtin_ctz(bits);
+	else
+		end = NUM_BLOCKS - 1;
+
+	/* The last loop flag before the end is the one that counts */
+	if (!ignore_loop) {
+		word = end / 32;
+		bits = loop_flags[word] & (~0u >> (31 - (end & 31)));
+
+		while (!bits && word > block / 32)
+			bits = loop_flags[--word];
+
+		if (bits) {
+			word = word * 32 + 31 - __builtin_clz(bits);
+			if (word >= block)
+				*loop_addr = word * BLOCK_SIZE;
+		}
+	}
+
+	seg->end = (end + 1) * BLOCK_SAMPLES;
+	seg->loop = *loop_addr / BLOCK_SIZE * BLOCK_SAMPLES;
+	seg->repeat = (spu_ram[end * BLOCK_SIZE + 1]
+		       & (BLOCK_END | BLOCK_REPEAT))
+		== (BLOCK_END | BLOCK_REPEAT);
+}
+
+/* AICA channels. Everything here must be called with the G2 bus locked. */
+
+static void aica_write(uintptr_t addr, uint32_t val)
+{
+	static unsigned int count;
+
+	if (!(count++ & 7))
+		g2_fifo_wait();
+
+	g2_write_32_raw(addr, val);
+}
+
+static void hw_write(unsigned int chn, unsigned int reg, uint32_t val)
+{
+	aica_write(AICA_REGS + chn * 0x80 + reg, val);
+}
+
+static void pair_write(const struct pair *pair, unsigned int reg, uint32_t val)
+{
+	hw_write(pair->chn, reg, val);
+	hw_write(pair->chn + 1, reg, val);
+}
+
+static void pair_write_ctrl(struct pair *pair, uint16_t ctrl)
+{
+	pair->ctrl = ctrl;
+	pair_write(pair, CHN_CTRL, ctrl);
+}
+
+/* Start and stop all the channels according to their key-on bit, at once.
+ * This has no effect on the ones already started. */
+static void hw_key_execute(void)
+{
+	hw_write(KEY_CHN, CHN_CTRL, CTRL_KEYEX);
+	free_ready = free_count;
+}
+
+/* The caller must call hw_key_execute() afterwards */
+static void pair_free(struct pair *pair)
+{
+	pair->draining = 0;
+	pair_write_ctrl(pair, pair->ctrl & ~CTRL_KEYON);
+	free_pairs[free_count++] = pair;
+}
+
+static struct pair *pair_alloc(void)
+{
+	struct pair *pair;
+	unsigned int i;
+
+	if (!free_ready) {
+		for (i = 0; i < NUM_PAIRS; i++) {
+			if (pairs[i].draining)
+				pair_free(&pairs[i]);
+		}
+
+		/* A channel only starts again if it was seen stopped, and the
+		 * AICA looks at it once per sample. */
+		hw_key_execute();
+		g2_fifo_wait();
+		timer_spin_delay_ns(25000);
+	}
+
+	pair = free_pairs[0];
+	free_count--;
+	free_ready--;
+	memmove(&free_pairs[0], &free_pairs[1],
+		free_count * sizeof(free_pairs[0]));
+
+	return pair;
+}
+
+static uint32_t hw_pitch(unsigned int pitch)
+{
+	unsigned int msb;
+
+	/* The lowest the AICA can do */
+	if (pitch < 0x10)
+		pitch = 0x10;
+
+	msb = 31 - __builtin_clz(pitch);
+
+	return ((msb - 12) & 0xf) << 11 | (((pitch << 10) >> msb) & 0x3ff);
+}
+
+static bool voice_is_noise(const struct voice *v)
+{
+	return noise_mask & (1u << (v - voices));
+}
+
+/* Decide what the AICA has to play for the current segment of a voice */
+static void voice_plan(struct voice *v)
+{
+	struct segment seg = v->seg;
+	uint32_t loop_addr = v->loop_addr;
+	unsigned int i;
+
+	if (voice_is_noise(v)) {
+		v->hw_start = v->hw_loop_start = 0;
+		v->hw_end = NOISE_SAMPLES;
+		v->hw_loop = true;
+		return;
+	}
+
+	/* If the "loop" is just the data that follows, play it as one */
+	for (i = 0; i < 4 && seg.repeat && seg.loop == seg.end
+	     && seg.end < NUM_BLOCKS * BLOCK_SAMPLES; i++)
+		find_segment(&seg, seg.end / BLOCK_SAMPLES,
+			     &loop_addr, v->ignore_loop);
+
+	v->hw_loop_start = v->hw_start;
+	v->hw_end = seg.end;
+	v->hw_loop = false;
+
+	if (seg.end - v->hw_start > HW_MAX_SAMPLES) {
+		/* voice_continue() will do the rest */
+		v->hw_end = v->hw_start + HW_MAX_SAMPLES;
+	} else if (seg.repeat && seg.loop >= v->hw_start
+		   && seg.loop < seg.end) {
+		v->hw_loop_start = seg.loop;
+		v->hw_loop = true;
+	}
+}
+
+/* The data or the loop address changed: update what the AICA plays */
+static void voice_replan(struct voice *v)
+{
+	uint32_t loop_start = v->hw_loop_start, end = v->hw_end;
+	bool loop = v->hw_loop;
+	g2_ctx_t ctx;
+
+	if (!v->pair || v->hw_restart)
+		return;
+
+	voice_plan(v);
+
+	if (loop_start == v->hw_loop_start && end == v->hw_end
+	    && loop == v->hw_loop)
+		return;
+
+	ctx = g2_lock();
+	pair_write(v->pair, CHN_LOOP_START, v->hw_loop_start - v->hw_start);
+	pair_write(v->pair, CHN_LOOP_END, v->hw_end - v->hw_start);
+	if (loop != v->hw_loop)
+		pair_write_ctrl(v->pair, v->pair->ctrl ^ CTRL_LOOP);
+	g2_unlock(ctx);
+}
+
+/* Attenuation for the AICA, 16 steps for a factor of two */
+static unsigned int hw_level(int att)
+{
+	if (att < 0)
+		return 0;
+
+	return min_u((att + ATT_OCTAVE / 32) / (ATT_OCTAVE / 16),
+		     LEVEL_SILENT);
+}
+
+static unsigned int voice_level(const struct voice *v, int vol,
+				unsigned int side)
+{
+	unsigned int att;
+
+	if (!v->audible || !vol || !v->pitch || !(spu_ctrl & CTRL_UNMUTE))
+		return LEVEL_SILENT;
+
+	att = attenuation(vol, 15) + v->att[side] + master_att[side];
+
+	return hw_level(att);
+}
+
+static unsigned int voice_hw_pitch(const struct voice *v)
+{
+	unsigned int clock;
+
+	if (!voice_is_noise(v))
+		return v->pitch;
+
+	/* The noise has its own clock, common to all voices */
+	clock = (spu_ctrl >> 10) & 0xf;
+
+	return clock < 14 ? 0x1000 >> (14 - clock) : 0x1000;
+}
+
+/* Write the volumes and pitch that changed. */
+static void voice_update_hw(struct voice *v)
+{
+	struct pair *pair = v->pair;
+	struct adsr adsr = v->adsr;
+	unsigned int i, level, pitch;
+
+	/* The volume will be used until the next update. An attack can be
+	 * much shorter than that; use where it will be at half-way. */
+	if (v->audible && adsr.state == ADSR_ATTACK)
+		adsr_run(&adsr, UPDATE_SAMPLES / 2);
+
+	pitch = hw_pitch(voice_hw_pitch(v));
+	if (pitch != pair->pitch) {
+		pair->pitch = pitch;
+		pair_write(pair, CHN_PITCH, pitch);
+	}
+
+	for (i = 0; i < 2; i++) {
+		level = voice_level(v, adsr.vol, i);
+		if (level == pair->level[i])
+			continue;
+
+		pair->level[i] = level;
+
+		/* Filter off */
+		hw_write(pair->chn + i, CHN_LEVEL, level << 8 | 0x24);
+	}
+}
+
+/* Start voices on the AICA, from hw_start */
+static void hw_start_voices(uint32_t mask)
+{
+	struct pair *old;
+	struct voice *v;
+	uint32_t addr;
+	g2_ctx_t ctx;
+
+	ctx = g2_lock();
+
+	for (v = voices; mask; v++, mask >>= 1) {
+		if (!(mask & 1))
+			continue;
+
+		voice_plan(v);
+		v->hw_restart = false;
+
+		old = v->pair;
+		v->pair = pair_alloc();
+		voice_update_hw(v);
+
+		addr = sample_to_aica(v->hw_start);
+		pair_write(v->pair, CHN_ADDR, addr & 0xffff);
+		pair_write(v->pair, CHN_LOOP_START,
+			   v->hw_loop_start - v->hw_start);
+		pair_write(v->pair, CHN_LOOP_END, v->hw_end - v->hw_start);
+		pair_write_ctrl(v->pair, CTRL_KEYON
+				| (v->hw_loop ? CTRL_LOOP : 0) | addr >> 16);
+
+		if (old)
+			pair_free(old);
+	}
+
+	hw_key_execute();
+
+	g2_unlock(ctx);
+}
+
+/* Get the position of an AICA channel, in samples from its start */
+static uint32_t hw_get_position(unsigned int chn)
+{
+	uint32_t val;
+	g2_ctx_t ctx;
+
+	ctx = g2_lock();
+	g2_fifo_wait();
+	g2_write_32_raw(AICA_MONITOR, chn << 8);
+	g2_fifo_wait();
+	/* It's updated once per sample */
+	timer_spin_delay_ns(25000);
+	val = g2_read_32_raw(AICA_POSITION) & 0xffff;
+	g2_unlock(ctx);
+
+	return val;
+}
+
+/* The AICA can't play more than 65535 samples in one go. Move the start of
+ * the longer ones to where the AICA is, once it has done half of that. */
+static void voice_continue(struct voice *v)
+{
+	uint32_t pos, model = v->pos >> POS_SHIFT;
+
+	if (v->hw_loop || v->hw_end >= v->seg.end
+	    || v->hw_end - v->hw_start < HW_MAX_SAMPLES
+	    || model < v->hw_start + HW_MAX_SAMPLES / 2)
+		return;
+
+	pos = hw_get_position(v->pair->chn);
+	pos = pos ? pos + v->hw_start : model;
+
+	/* What it plays until it's started again */
+	pos += (v->pitch * 2) >> POS_SHIFT;
+
+	if (pos < v->seg.end) {
+		v->hw_start = pos;
+		v->hw_restart = true;
+	}
+}
+
+/* Voices */
+
+static void voice_find_segment(struct voice *v, unsigned int block)
+{
+	find_segment(&v->seg, block, &v->loop_addr, v->ignore_loop);
+}
+
+static bool irq_in_range(uint32_t from, uint32_t to)
+{
+	uint32_t pos = (irq_addr / BLOCK_SIZE * BLOCK_SAMPLES) << POS_SHIFT;
+
+	return pos >= from && pos <= to;
+}
+
+/* The voice reached the end of its segment and jumps to the loop address.
+ * Returns that address. */
+static uint32_t voice_loop(struct voice *v)
+{
+	struct segment old = v->seg;
+	uint32_t len;
+
+	if (!old.repeat) {
+		/* The AICA stops by itself. It may not be there yet, so let it
+		 * finish. */
+		if (v->pair) {
+			v->pair->draining = 2;
+			v->pair = NULL;
+		}
+		v->audible = false;
+		v->hw_restart = false;
+		v->adsr.vol = 0;
+		v->adsr.state = ADSR_RELEASE;
+	}
+
+	v->pos -= old.end << POS_SHIFT;
+	voice_find_segment(v, v->loop_addr / BLOCK_SIZE);
+
+	/* Don't go one by one through loops shorter than an update */
+	len = (v->seg.end - old.loop) << POS_SHIFT;
+	if (v->seg.repeat && v->seg.loop == old.loop && v->pos >= len) {
+		v->pos %= len;
+		if (irq_in_range(old.loop << POS_SHIFT,
+				 (v->seg.end << POS_SHIFT) - 1))
+			do_irq(0);
+	}
+
+	v->pos += old.loop << POS_SHIFT;
+
+	if (!v->audible || voice_is_noise(v))
+		return old.loop << POS_SHIFT;
+
+	if (old.loop == old.end && v->hw_end > old.end) {
+		/* Just the data that follows; the AICA went on with it */
+		voice_replan(v);
+	} else if (!v->hw_loop || v->hw_loop_start != old.loop
+		   || v->hw_end != old.end) {
+		/* Not something that the AICA can do by itself */
+		v->hw_start = min_u(v->pos >> POS_SHIFT, v->seg.end - 1);
+		v->hw_restart = true;
+	}
+
+	return old.loop << POS_SHIFT;
+}
+
+/* Bring a voice up to date */
+static void voice_sync(struct voice *v, uint32_t cycles)
+{
+	int32_t diff = cycles - v->cycles;
+	unsigned int samples, nb;
+	uint32_t from;
+	bool irq = irq_enabled();
+
+	if (!v->running || diff < CYCLES_PER_SAMPLE)
+		return;
+
+	samples = (uint32_t)diff / CYCLES_PER_SAMPLE;
+	v->cycles += samples * CYCLES_PER_SAMPLE;
+
+	if (v->audible && !adsr_run(&v->adsr, samples))
+		v->audible = false;
+
+	/* The hardware goes on playing silently. This only matters for the
+	 * interrupts. */
+	if (!v->audible && !irq) {
+		v->running = false;
+		return;
+	}
+
+	while (samples) {
+		/* Don't let the position overflow */
+		nb = min_u(samples, 0x4000);
+		samples -= nb;
+
+		from = v->pos + 1;
+		v->pos += nb * v->pitch;
+
+		while (v->pos >= v->seg.end << POS_SHIFT) {
+			if (irq && irq_in_range(from, (v->seg.end << POS_SHIFT) - 1))
+				do_irq(0);
+
+			from = voice_loop(v);
+		}
+
+		if (irq && irq_in_range(from, v->pos))
+			do_irq(0);
+	}
+}
+
+static void flush_writes(void);
+
+static void voices_start(uint32_t mask, uint32_t cycles)
+{
+	unsigned int i, block;
+	uint32_t hw_mask = 0;
+	struct voice *v;
+
+	flush_writes();
+
+	for (i = 0; i < NUM_VOICES; i++) {
+		if (!(mask & (1u << i)))
+			continue;
+
+		v = &voices[i];
+		block = (spu_regs[(i * 0x10 + 6) / 2] & ~1) * 8 / BLOCK_SIZE;
+		if (!block)
+			continue;
+
+		v->running = true;
+		v->audible = block >= FIRST_BLOCK;
+		v->ignore_loop = false;
+		v->cycles = cycles;
+		v->pos = (block * BLOCK_SAMPLES) << POS_SHIFT;
+		v->adsr.state = ADSR_ATTACK;
+		v->adsr.vol = 0;
+		v->adsr.counter = 0;
+		voice_find_segment(v, block);
+
+		if (irq_enabled() && irq_in_range(v->pos, v->pos))
+			do_irq(0);
+
+		if (v->audible) {
+			v->hw_start = block * BLOCK_SAMPLES;
+			hw_mask |= 1u << i;
+		}
+	}
+
+	if (hw_mask) {
+		hw_start_voices(hw_mask);
+		schedule(cycles, UPDATE_SAMPLES);
+	}
+}
+
+static void voices_release(uint32_t mask, uint32_t cycles)
+{
+	struct voice *v;
+
+	for (v = voices; mask; v++, mask >>= 1) {
+		if (!(mask & 1))
+			continue;
+
+		voice_sync(v, cycles);
+		if (v->audible) {
+			v->adsr.state = ADSR_RELEASE;
+			v->adsr.counter = 0;
+			schedule(cycles, UPDATE_SAMPLES);
+		}
+	}
+}
+
+/* Bring everything up to date, and tell the AICA about it */
+static void update(uint32_t cycles)
+{
+	uint32_t restart = 0;
+	struct voice *v;
+	g2_ctx_t ctx;
+
+	for (v = voices; v < &voices[NUM_VOICES]; v++) {
+		voice_sync(v, cycles);
+
+		if (v->audible && !v->hw_restart)
+			voice_continue(v);
+		if (v->audible && v->hw_restart)
+			restart |= 1u << (v - voices);
+	}
+
+	if (restart)
+		hw_start_voices(restart);
+
+	ctx = g2_lock();
+	for (v = voices; v < &voices[NUM_VOICES]; v++) {
+		if (!v->pair)
+			continue;
+
+		voice_update_hw(v);
+
+		if (!v->audible) {
+			pair_free(v->pair);
+			v->pair = NULL;
+		}
+	}
+
+	if (free_ready != free_count)
+		hw_key_execute();
+	g2_unlock(ctx);
+}
+
+/* Stop the channels left to finish their sample, once per frame */
+static void stop_drained(void)
+{
+	struct pair *pair;
+	g2_ctx_t ctx;
+
+	ctx = g2_lock();
+	for (pair = pairs; pair < &pairs[NUM_PAIRS]; pair++) {
+		if (pair->draining && !--pair->draining)
+			pair_free(pair);
+	}
+	g2_unlock(ctx);
+}
+
+/* Interrupts from the transfer address and the capture buffers */
+static void time_sync(uint32_t cycles)
+{
+	int32_t diff = cycles - time_cycles;
+	unsigned int samples, left;
+
+	if (diff < CYCLES_PER_SAMPLE)
+		return;
+
+	samples = (uint32_t)diff / CYCLES_PER_SAMPLE;
+	time_cycles += samples * CYCLES_PER_SAMPLE;
+
+	if (irq_enabled() && irq_addr < 0x1000) {
+		left = (irq_addr / 2 - capture_pos) & 0x1ff;
+		if (left && left <= samples)
+			do_irq(0);
+	}
+
+	if (dma_active && (int32_t)(dma_end_cycles - cycles) < 0)
+		dma_active = false;
+	if (!dma_active && spu_addr == irq_addr)
+		do_irq(0);
+
+	capture_pos = (capture_pos + samples) & 0x1ff;
+	spu_stat = (spu_stat & ~0x800) | ((capture_pos << 3) & 0x800);
+}
+
+/* Number of samples until a voice gets to a position ahead of it */
+static unsigned int samples_until(const struct voice *v, uint32_t dist)
+{
+	return dist / v->pitch + 1;
+}
+
+static void schedule_next(uint32_t cycles)
+{
+	unsigned int next = SAMPLES_PER_FRAME;
+	uint32_t irq_pos = irq_addr / BLOCK_SIZE * BLOCK_SAMPLES;
+	struct adsr_rate rate;
+	const struct voice *v;
+	uint32_t end;
+
+	for (v = voices; v < &voices[NUM_VOICES]; v++) {
+		if (!v->running)
+			continue;
+
+		if (v->audible && adsr_get_rate(&v->adsr, &rate)
+		    && rate.shift < 5)
+			next = min_u(next, UPDATE_SAMPLES);
+
+		if (!v->pitch)
+			continue;
+
+		end = (v->seg.end << POS_SHIFT) - v->pos;
+
+		/* The AICA has to be told where to go next */
+		if (v->audible && !v->hw_loop && v->seg.repeat)
+			next = min_u(next, samples_until(v, end));
+
+		if (!irq_enabled() || irq_pos >= v->seg.end)
+			continue;
+
+		if (irq_pos << POS_SHIFT > v->pos)
+			next = min_u(next, samples_until(v,
+					(irq_pos << POS_SHIFT) - v->pos));
+		else if (irq_pos >= v->seg.loop)
+			next = min_u(next, samples_until(v, end
+					+ ((irq_pos - v->seg.loop) << POS_SHIFT)));
+	}
+
+	if (irq_enabled() && irq_addr < 0x1000) {
+		end = (irq_addr / 2 - capture_pos) & 0x1ff;
+		if (end)
+			next = min_u(next, end);
+	}
+
+	if (next < SAMPLES_PER_FRAME)
+		schedule(cycles, next);
+}
+
+/* Sound RAM */
+
+/* The data at these blocks changed */
+static void blocks_changed(unsigned int block, unsigned int end)
+{
+	uint32_t first = block * BLOCK_SAMPLES, last = end * BLOCK_SAMPLES;
+	struct voice *v;
+
+	decode_blocks(block, end);
+
+	for (v = voices; v < &voices[NUM_VOICES]; v++) {
+		if (!v->audible)
+			continue;
+
+		if (first < v->hw_end && last > min_u(v->pos >> POS_SHIFT,
+						      v->hw_loop_start)) {
+			voice_find_segment(v, (v->pos >> POS_SHIFT)
+					   / BLOCK_SAMPLES);
+			voice_replan(v);
+		}
+	}
+}
+
+static void flush_writes(void)
+{
+	unsigned int block = dirty_first, end = dirty_end;
+
+	if (end) {
+		dirty_first = dirty_end = 0;
+		blocks_changed(block, end);
+	}
+}
+
+static void write_data(uint16_t val)
+{
+	unsigned int block = spu_addr / BLOCK_SIZE;
+
+	/* Written one after the other, so they are decoded in one go later */
+	if (dirty_end && block + 1 != dirty_end && block != dirty_end)
+		flush_writes();
+	if (!dirty_end)
+		dirty_first = block;
+	dirty_end = block + 1;
+
+	memcpy(&spu_ram[spu_addr], &val, sizeof(val));
+	spu_addr = (spu_addr + 2) & (RAM_SIZE - 2);
+
+	if (spu_addr == irq_addr)
+		do_irq(0);
+}
+
+static void dma_done(uint32_t addr, unsigned int len, uint32_t cycles,
+		     unsigned int cycles_per_byte)
+{
+	unsigned int irq_after = (irq_addr - addr) & (RAM_SIZE - 1);
+
+	if (irq_after < len)
+		do_irq(irq_after * cycles_per_byte);
+
+	dma_end_cycles = cycles + len * 10;
+	dma_active = true;
+}
+
+void SPUwriteDMAMem(unsigned short *addr, int size, unsigned int cycles)
+{
+	unsigned int len, left = size * 2;
+	const uint8_t *src = (const uint8_t *)addr;
+	uint32_t start = spu_addr;
+
+	flush_writes();
+
+	for (; left; left -= len) {
+		len = min_u(left, RAM_SIZE - spu_addr);
+		memcpy(&spu_ram[spu_addr], src, len);
+
+		blocks_changed(spu_addr / BLOCK_SIZE,
+			       (spu_addr + len + BLOCK_SIZE - 1) / BLOCK_SIZE);
+
+		src += len;
+		spu_addr = (spu_addr + len) & (RAM_SIZE - 1);
+	}
+
+	/* Matches the timing in psxdma.c */
+	dma_done(start, size * 2, cycles, 4);
+}
+
+void SPUreadDMAMem(unsigned short *addr, int size, unsigned int cycles)
+{
+	unsigned int len, left = size * 2;
+	uint8_t *dst = (uint8_t *)addr;
+	uint32_t start = spu_addr;
+
+	for (; left; left -= len) {
+		len = min_u(left, RAM_SIZE - spu_addr);
+		memcpy(dst, &spu_ram[spu_addr], len);
+
+		dst += len;
+		spu_addr = (spu_addr + len) & (RAM_SIZE - 1);
+	}
+
+	dma_done(start, size * 2, cycles, 1);
+}
+
+/* Registers */
+
+static unsigned int volume_attenuation(uint16_t val)
+{
+	int vol;
+
+	if (val & 0x8000) {
+		/* The sweeps aren't done. Use a fixed volume instead: loud if
+		 * it goes up, low if it goes down. */
+		vol = (val & 0x2000) ? 0x1000 : 0x3000;
+	} else {
+		/* 15 bits, signed. The AICA can't invert the phase. */
+		vol = (int16_t)(val << 1) >> 1;
+		if (vol < 0)
+			vol = -vol;
+	}
+
+	return attenuation(vol, 14);
+}
+
+static void write_voice_register(unsigned int nb, unsigned int reg,
+				 uint16_t val, uint32_t cycles)
+{
+	struct voice *v = &voices[nb];
+
+	switch (reg) {
+	case 0x0:
+	case 0x2:
+		v->att[reg / 2] = volume_attenuation(val);
+		break;
+	case 0x4:
+		voice_sync(v, cycles);
+		v->pitch = val > 0x3fff ? 0x3fff : val;
+		break;
+	case 0x8:
+		voice_sync(v, cycles);
+		v->adsr.lo = val;
+		break;
+	case 0xa:
+		voice_sync(v, cycles);
+		v->adsr.hi = val;
+		break;
+	case 0xe:
+		voice_sync(v, cycles);
+		v->loop_addr = (val & ~1) * 8;
+		v->ignore_loop = true;
+		if (v->running) {
+			v->seg.loop = v->loop_addr / BLOCK_SIZE * BLOCK_SAMPLES;
+			if (v->audible)
+				voice_replan(v);
+		}
+		break;
+	default:
+		return;
+	}
+
+	if (v->audible)
+		schedule(cycles, UPDATE_SAMPLES / 2);
+}
+
+static void write_control(uint16_t val, uint32_t cycles)
+{
+	bool irq = irq_enabled();
+	struct voice *v;
+
+	for (v = voices; v < &voices[NUM_VOICES]; v++)
+		voice_sync(v, cycles);
+
+	spu_ctrl = val;
+	spu_stat = (spu_stat & ~0xbf) | (val & 0x3f) | ((val << 2) & 0x80);
+	if (!(val & CTRL_IRQ))
+		spu_stat &= ~STAT_IRQ;
+
+	schedule(cycles, UPDATE_SAMPLES / 2);
+	if (!irq && irq_enabled())
+		schedule_next(cycles);
+}
+
+static void write_noise(uint32_t mask, uint32_t cycles)
+{
+	uint32_t changed = mask ^ noise_mask;
+	struct voice *v;
+
+	noise_mask = mask;
+
+	for (v = voices; changed; v++, changed >>= 1) {
+		if (!(changed & 1) || !v->audible)
+			continue;
+
+		voice_sync(v, cycles);
+		v->hw_start = v->pos >> POS_SHIFT;
+		v->hw_restart = true;
+		schedule(cycles, 1);
+	}
 }
 
 void SPUwriteRegister(unsigned long reg, unsigned short val,
 		      unsigned int cycles)
 {
-	reg &= 0xfff;
+	unsigned int idx;
+	uint16_t old;
 
+	reg &= 0xffe;
 	if (reg < 0xc00)
 		return;
 
-	spu_regs[(reg - 0xc00) >> 1] = val;
+	idx = (reg - 0xc00) / 2;
+	old = spu_regs[idx];
+	spu_regs[idx] = val;
 
-	if (reg < 0xd80)
+	if (reg < 0xd80) {
+		/* Writing the loop address always has an effect */
+		if (old != val || (reg & 0xf) == 0xe)
+			write_voice_register((reg - 0xc00) >> 4, reg & 0xf,
+					     val, cycles);
 		return;
+	}
 
 	switch (reg) {
+	case H_SPUmvolL:
+	case H_SPUmvolR:
+		master_att[(reg - H_SPUmvolL) / 2] = volume_attenuation(val);
+		/* The current volume can be read back */
+		spu_regs[(reg - H_SPUmvolL + H_SPUcmvolL - 0xc00) / 2] = val << 1;
+		schedule(cycles, UPDATE_SAMPLES / 2);
+		break;
+	case H_SPUon1:
+	case H_SPUon2:
+		if (val) {
+			keyon_cycles = cycles;
+			voices_start(reg == H_SPUon1 ? val : (val & 0xff) << 16,
+				     cycles);
+		}
+		break;
+	case H_SPUoff1:
+	case H_SPUoff2:
+		/* Ignored right after a key on */
+		if (cycles - keyon_cycles < CYCLES_PER_SAMPLE + 18)
+			val &= ~spu_regs[idx - 2];
+		voices_release(reg == H_SPUoff1 ? val : (val & 0xff) << 16,
+			       cycles);
+		break;
+	case H_Noise1:
+		write_noise((noise_mask & ~0xffff) | val, cycles);
+		break;
+	case H_Noise2:
+		write_noise((noise_mask & 0xffff) | (val & 0xff) << 16, cycles);
+		break;
+	case H_SPUirqAddr:
+		irq_addr = (uint32_t)val << 3;
+		if (irq_enabled())
+			schedule_next(cycles);
+		break;
 	case H_SPUaddr:
 		spu_addr = (uint32_t)val << 3;
 		break;
 	case H_SPUdata:
-		aram_write(spu_mem + spu_addr, &val, 2);
-		spu_addr = (spu_addr + 2) & 0x7ffff;
+		write_data(val);
 		break;
 	case H_SPUctrl:
-		spu_ctrl = val;
-		break;
-	case H_SPUstat:
-		spu_stat = val & 0xf800;
-		break;
-	case H_SPUirqAddr:
-		spu_irq = val;
+		write_control(val, cycles);
 		break;
 	case H_CDLeft:
-		if (cdda_cb)
-			cdda_cb(0, val);
-		break;
 	case H_CDRight:
 		if (cdda_cb)
-			cdda_cb(1, val);
+			cdda_cb((reg - H_CDLeft) / 2, val);
 		break;
 	default:
 		break;
@@ -148,23 +1415,22 @@ void SPUwriteRegister(unsigned long reg, unsigned short val,
 
 unsigned short SPUreadRegister(unsigned long reg, unsigned int cycles)
 {
+	struct voice *v;
 	uint16_t val;
 
-	reg &= 0xfff;
-
+	reg &= 0xffe;
 	if (reg < 0xc00)
 		return 0;
 
 	if (reg < 0xd80) {
+		v = &voices[(reg - 0xc00) >> 4];
+
 		switch (reg & 0xf) {
 		case 0xc:
-			adsr_dummy_vol = !adsr_dummy_vol;
-
-			return adsr_dummy_vol;
-
+			voice_sync(v, cycles);
+			return v->audible ? v->adsr.vol : 0;
 		case 0xe:
-			return 0;
-
+			return v->loop_addr >> 3;
 		default:
 			break;
 		}
@@ -176,60 +1442,139 @@ unsigned short SPUreadRegister(unsigned long reg, unsigned int cycles)
 	case H_SPUstat:
 		return spu_stat;
 	case H_SPUaddr:
-		return (unsigned short)(spu_addr >> 3);
+		return spu_addr >> 3;
 	case H_SPUdata:
-		aram_read(&val, spu_mem + spu_addr, 2);
-		spu_addr = (spu_addr + 2) & 0x7ffff;
+		memcpy(&val, &spu_ram[spu_addr], sizeof(val));
+		spu_addr = (spu_addr + 2) & (RAM_SIZE - 2);
 		return val;
-	case H_SPUirqAddr:
-		return spu_irq;
 	default:
-		return spu_regs[(reg - 0xc00) >> 1];
+		return spu_regs[(reg - 0xc00) / 2];
 	}
 }
 
-void SPUwriteDMAMem(unsigned short *addr, int size, unsigned int cycles)
+void SPUasync(unsigned int cycle, unsigned int flags)
 {
-	int nb_words;
+	event_pending = false;
 
-	for (; size > 0; size -= nb_words) {
-		if (spu_addr + size >= 0x80000)
-			nb_words = (0x80000 - spu_addr) / 2;
-		else
-			nb_words = size;
+	flush_writes();
+	time_sync(cycle);
+	if (flags & 1)
+		stop_drained();
+	update(cycle);
+	schedule_next(cycle);
+}
 
-		aram_write(spu_mem + spu_addr, addr, nb_words * 2);
-		spu_addr = (spu_addr + nb_words * 2) & 0x7ffff;
-		addr += nb_words;
+/* Fill the noise buffer with what the PSX's generator gives */
+static void init_noise(void)
+{
+	static int16_t buf[NOISE_SAMPLES / 16] __attribute__((aligned(32)));
+	unsigned int i, j, bit;
+	uint16_t val = 1;
+
+	for (i = 0; i < NOISE_SAMPLES; i += NOISE_SAMPLES / 16) {
+		for (j = 0; j < NOISE_SAMPLES / 16; j++) {
+			bit = 0x69696969 >> ((val >> 10) & 0x1f);
+			bit ^= val >> 15;
+			val = (val << 1) | (bit & 1);
+			buf[j] = val;
+		}
+
+		spu_memload_sq(sample_to_aica(i), buf, sizeof(buf));
 	}
 }
 
-void SPUreadDMAMem(unsigned short *addr, int size, unsigned int cycles)
+static void init_channels(void)
 {
-	int nb_words;
+	struct pair *pair;
+	unsigned int i;
+	g2_ctx_t ctx = g2_lock();
 
-	for (; size > 0; size -= nb_words) {
-		if (spu_addr + size >= 0x80000)
-			nb_words = (0x80000 - spu_addr) / 2;
-		else
-			nb_words = size;
+	for (i = 0; i < NUM_PAIRS; i++) {
+		pair = &pairs[i];
+		pair->chn = i * 2;
+		pair->draining = 0;
+		pair->ctrl = 0;
+		pair->pitch = 0xffff;
+		pair->level[0] = pair->level[1] = LEVEL_UNKNOWN;
+		free_pairs[i] = pair;
 
-		aram_read(addr, spu_mem + spu_addr, nb_words * 2);
-		spu_addr = (spu_addr + nb_words * 2) & 0x7ffff;
-		addr += nb_words;
+		/* The envelope goes up and down at once, and stays up */
+		pair_write(pair, CHN_ENV1, 0x1f);
+		pair_write(pair, CHN_ENV2, 0x1f);
+		pair_write(pair, CHN_LFO, 0);
+		pair_write(pair, CHN_DSP, 0);
+
+		/* Full volume, one on each side */
+		hw_write(pair->chn, CHN_PAN, 0xf1f);
+		hw_write(pair->chn + 1, CHN_PAN, 0xf0f);
 	}
+
+	free_count = free_ready = NUM_PAIRS;
+
+	g2_unlock(ctx);
 }
 
-void SPUplayADPCMchannel(void *xap, unsigned int cycles, int is_start)
+long SPUinit(void)
 {
+	unsigned int i;
+
+	for (i = 0; i < 64; i++)
+		att_lut[i] = 128.5f - 128.0f * log2f(1.0f + i / 64.0f);
+
+	memset(voices, 0, sizeof(voices));
+	memset(spu_ram, 0, sizeof(spu_ram));
+	memset(spu_regs, 0, sizeof(spu_regs));
+	memset(end_flags, 0, sizeof(end_flags));
+	memset(loop_flags, 0, sizeof(loop_flags));
+	spu_ctrl = spu_stat = 0;
+	spu_addr = irq_addr = 0;
+	noise_mask = 0;
+	dirty_first = dirty_end = 0;
+	hist_block = 0;
+	dma_active = event_pending = false;
+	master_att[0] = master_att[1] = ATT_SILENT;
+
+	for (i = 0; i < NUM_VOICES; i++)
+		voices[i].att[0] = voices[i].att[1] = ATT_SILENT;
+
+	/* This also stops all the channels. KOS's own endless loop jumps before
+	 * address zero, that is to the end of the RAM where the samples are.
+	 * Use one that stays where it is. */
+	spu_disable();
+	spu_memset_sq(0, ARM_LOOP, 32);
+	spu_enable();
+
+	spu_memset_sq(SAMPLES_MEM, 0, NUM_BLOCKS * BLOCK_BYTES);
+
+	init_noise();
+	init_channels();
+
+	return 0;
 }
 
-/* Load only. Called first to get a buffer for the sound RAM, then again once
- * it's filled. */
+long SPUshutdown(void)
+{
+	spu_disable();
+	spu_enable();
+
+	return 0;
+}
+
+long SPUopen(void)
+{
+	return 0;
+}
+
+long SPUclose(void)
+{
+	return 0;
+}
+
+/* Load only. Called first to get the address of the sound RAM, then again once
+ * it's filled. The voices that were playing aren't started again. */
 long SPUfreeze(int mode, SPUFreeze_t *pF, unsigned short **ram,
 	       void *pF2, unsigned int cycles)
 {
-	static void *buf;
 	unsigned long reg;
 	uint16_t val;
 
@@ -237,25 +1582,31 @@ long SPUfreeze(int mode, SPUFreeze_t *pF, unsigned short **ram,
 		return 0;
 
 	if (!pF) {
-		buf = malloc(512 * 1024);
-		*ram = buf;
+		*ram = (unsigned short *)spu_ram;
 		return 1;
 	}
-
-	spu_memload(spu_mem, buf, 512 * 1024);
-	free(buf);
-	buf = NULL;
 
 	for (reg = 0xc00; reg < 0xc00 + sizeof(pF->SPUPorts); reg += 2) {
 		/* This would write to the sound RAM */
 		if (reg == H_SPUdata)
+			continue;
+		/* These would start or stop the voices */
+		if (reg >= H_SPUon1 && reg <= H_SPUoff2)
 			continue;
 
 		memcpy(&val, &pF->SPUPorts[reg - 0xc00], sizeof(val));
 		SPUwriteRegister(reg, val, cycles);
 	}
 
+	time_cycles = cycles;
+	keyon_cycles = cycles - RAM_SIZE;
+	blocks_changed(0, NUM_BLOCKS);
+
 	return 1;
+}
+
+void SPUplayADPCMchannel(void *ptr, unsigned int cycles, int is_start)
+{
 }
 
 void SPUsetCDvol(unsigned char ll, unsigned char lr,
@@ -263,8 +1614,14 @@ void SPUsetCDvol(unsigned char ll, unsigned char lr,
 {
 }
 
-void SPUregisterCallback(void (*cb)(void))
+int SPUplayCDDAchannel(short *pcm, int nbytes, unsigned int cycle, int is_start)
 {
+	return -1;
+}
+
+void SPUregisterCallback(void (*cb)(int))
+{
+	irq_cb = cb;
 }
 
 void SPUregisterCDDAVolume(void (*cb)(short, short))
@@ -272,15 +1629,7 @@ void SPUregisterCDDAVolume(void (*cb)(short, short))
 	cdda_cb = cb;
 }
 
-int SPUplayCDDAchannel(short *pcm, int nbytes, unsigned int cycle, int is_start)
-{
-	return -1;
-}
-
 void SPUregisterScheduleCb(void (*cb)(unsigned int))
 {
-}
-
-void SPUasync(unsigned int cycle, unsigned int flags)
-{
+	schedule_cb = cb;
 }
