@@ -13,13 +13,15 @@
  * emulated time, as games can read the envelope and ask for an interrupt when
  * a voice reaches a given address.
  *
+ * CD audio (XA and CDDA) goes to a ring buffer, played by two more channels.
+ *
  * The ARM isn't used, it's left in an endless loop. The 2 MiB of the AICA's RAM
  * are used as follows:
  *   0x00000	the ARM's endless loop
+ *   0x10000	CD audio, left then right
  *   0x40000	samples
  *
- * Not handled: reverb, frequency modulation, volume sweeps, the capture
- * buffers, CD audio.
+ * Not handled: reverb, frequency modulation, volume sweeps, the capture buffers.
  */
 
 #include <arch/timer.h>
@@ -52,6 +54,7 @@
 #define CTRL_ON		0x8000
 #define CTRL_UNMUTE	0x4000
 #define CTRL_IRQ	0x0040
+#define CTRL_CD		0x0001
 #define STAT_IRQ	0x0040
 
 #define NUM_VOICES	24
@@ -59,6 +62,9 @@
 /* Pairs of AICA channels. There are more than voices, so that a voice can
  * start again on another pair in the same instant its old one is stopped. */
 #define NUM_PAIRS	30
+
+/* The two channels for the CD audio */
+#define STREAM_CHN	(NUM_PAIRS * 2)
 
 /* A channel that never plays, to write CTRL_KEYEX to. Writing it to another
  * one would also set its key-on bit, which the AICA clears by itself when a
@@ -97,7 +103,11 @@
 #define ARM_LOOP	0xeafffffe
 
 /* AICA RAM */
+#define STREAM_MEM	0x10000
 #define SAMPLES_MEM	0x40000
+
+/* Length of the ring buffer for the CD audio, in samples */
+#define STREAM_SAMPLES	0x4000
 
 /* AICA registers */
 #define AICA_REGS	0xa0700000
@@ -839,6 +849,327 @@ static void voice_continue(struct voice *v)
 	}
 }
 
+/* CD audio */
+
+/* A ring buffer that two channels play in a loop. The emulation gives the data
+ * at the speed it runs at, and that can be slower than a real PSX. Rather than
+ * having holes in the sound, play it slower too. */
+static struct {
+	bool playing, xa, mixed, silenced;
+	unsigned int rate;
+	unsigned int write;		/* position in the ring */
+	unsigned int fill;		/* last seen, in samples */
+	unsigned int target;		/* what it should be after a write */
+	int error;			/* average distance to that, times 16 */
+	unsigned int pitch, level[2];
+	uint8_t vol[2][2];		/* from left/right to left/right */
+	int att[2];
+
+	/* The store queues write 16 samples at once, the rest waits here */
+	int16_t buf[2][256 + 16] __attribute__((aligned(32)));
+	unsigned int left;
+
+	/* Emulated and real time of the last frames, for the speed */
+	uint32_t last_cycles;
+	uint64_t last_ns;
+	float cycles, ns;
+} stream;
+
+static uint32_t stream_mem(unsigned int side, unsigned int pos)
+{
+	return STREAM_MEM + (side * STREAM_SAMPLES + pos) * 2;
+}
+
+/* Called with the G2 bus locked */
+static void stream_update_hw(void)
+{
+	unsigned int i, level, pitch;
+	float speed, ratio;
+
+	if (!stream.playing)
+		return;
+
+	/* PSX clock: 33.8688 MHz */
+	speed = stream.ns > 0.0f
+		? stream.cycles * (1000.0f / 33.8688f) / stream.ns : 1.0f;
+	if (speed > 0.98f)
+		speed = 1.0f;
+	else if (speed < 0.25f)
+		speed = 0.25f;
+
+	/* Get slowly back to the right fill level */
+	ratio = (float)stream.error / (float)(stream.target * 64);
+	if (ratio > 0.05f)
+		ratio = 0.05f;
+	else if (ratio < -0.05f)
+		ratio = -0.05f;
+
+	pitch = hw_pitch((unsigned int)((float)stream.rate * (4096.0f / 44100.0f)
+					* speed * (1.0f + ratio)));
+	if (pitch != stream.pitch) {
+		stream.pitch = pitch;
+		hw_write(STREAM_CHN, CHN_PITCH, pitch);
+		hw_write(STREAM_CHN + 1, CHN_PITCH, pitch);
+	}
+
+	for (i = 0; i < 2; i++) {
+		level = LEVEL_SILENT;
+		if ((spu_ctrl & CTRL_CD) && stream.att[i] < ATT_SILENT / 2)
+			level = hw_level(stream.att[i] + (int)master_att[i]);
+
+		if (level != stream.level[i]) {
+			stream.level[i] = level;
+			hw_write(STREAM_CHN + i, CHN_LEVEL, level << 8 | 0x24);
+		}
+	}
+}
+
+static void stream_set_volumes(void)
+{
+	unsigned int i;
+	int vol;
+
+	/* The AICA only does the volume of each side. The rest is rare, and
+	 * done when the samples are copied. */
+	stream.mixed = stream.vol[0][1] || stream.vol[1][0];
+
+	for (i = 0; i < 2; i++) {
+		vol = (int16_t)spu_regs[(H_CDLeft - 0xc00) / 2 + i];
+		if (vol < 0)
+			vol = -vol;
+
+		stream.att[i] = attenuation(vol, 15);
+		if (!stream.mixed) {
+			/* 0x80 is the full volume, but it goes up to 0xff */
+			vol = stream.vol[i][i];
+			stream.att[i] += vol ? (int)attenuation(vol, 8) - ATT_OCTAVE
+				: ATT_SILENT;
+		}
+	}
+}
+
+static void stream_stop(void)
+{
+	g2_ctx_t ctx;
+
+	if (!stream.playing)
+		return;
+
+	stream.playing = false;
+
+	ctx = g2_lock();
+	hw_write(STREAM_CHN, CHN_CTRL, 0);
+	hw_write(STREAM_CHN + 1, CHN_CTRL, 0);
+	hw_key_execute();
+	g2_fifo_wait();
+	/* So that it can be started again right away */
+	timer_spin_delay_ns(25000);
+	g2_unlock(ctx);
+}
+
+static void stream_start(void)
+{
+	unsigned int i, addr;
+	g2_ctx_t ctx;
+
+	stream.playing = true;
+
+	ctx = g2_lock();
+	stream_update_hw();
+	for (i = 0; i < 2; i++) {
+		addr = stream_mem(i, 0);
+		hw_write(STREAM_CHN + i, CHN_ADDR, addr & 0xffff);
+		hw_write(STREAM_CHN + i, CHN_LOOP_START, 0);
+		hw_write(STREAM_CHN + i, CHN_LOOP_END, STREAM_SAMPLES);
+		hw_write(STREAM_CHN + i, CHN_CTRL,
+			 CTRL_KEYON | CTRL_LOOP | addr >> 16);
+	}
+	hw_key_execute();
+	g2_unlock(ctx);
+}
+
+/* Update the fill level. Stops if there's nothing left to play. */
+static void stream_check(void)
+{
+	unsigned int fill;
+
+	if (!stream.playing)
+		return;
+
+	fill = (stream.write - hw_get_position(STREAM_CHN))
+		& (STREAM_SAMPLES - 1);
+
+	/* It only goes down, unless the AICA got past the end */
+	if (fill > stream.fill)
+		stream_stop();
+
+	stream.fill = fill;
+}
+
+static void stream_silence(unsigned int pos, unsigned int nb)
+{
+	unsigned int i, len = min_u(nb, STREAM_SAMPLES - pos);
+
+	for (i = 0; i < 2; i++) {
+		spu_memset_sq(stream_mem(i, pos), 0, len * 2);
+		if (len < nb)
+			spu_memset_sq(stream_mem(i, 0), 0, (nb - len) * 2);
+	}
+}
+
+/* Once per frame */
+static void stream_frame(uint32_t cycles)
+{
+	uint64_t now = timer_ns_gettime64();
+
+	/* Averages, over half a second or so */
+	stream.cycles += (float)(cycles - stream.last_cycles)
+		- stream.cycles * (1.0f / 32.0f);
+	stream.ns += (float)(int64_t)(now - stream.last_ns)
+		- stream.ns * (1.0f / 32.0f);
+	stream.last_cycles = cycles;
+	stream.last_ns = now;
+
+	stream_check();
+
+	/* If the data is late or finished, there's old data after it */
+	if (stream.playing && !stream.silenced
+	    && stream.fill < stream.rate / 20) {
+		stream.silenced = true;
+		stream_silence(stream.write, (stream.rate / 10) & ~15);
+	}
+}
+
+static void stream_write_buf(unsigned int nb)
+{
+	unsigned int i, len = min_u(nb, STREAM_SAMPLES - stream.write);
+
+	for (i = 0; i < 2; i++) {
+		spu_memload_sq(stream_mem(i, stream.write), stream.buf[i],
+			       len * 2);
+		if (len < nb)
+			spu_memload_sq(stream_mem(i, 0), &stream.buf[i][len],
+				       (nb - len) * 2);
+	}
+
+	stream.write = (stream.write + nb) & (STREAM_SAMPLES - 1);
+}
+
+static int clamp16(int val)
+{
+	if (val > 32767)
+		return 32767;
+	if (val < -32768)
+		return -32768;
+	return val;
+}
+
+static void stream_copy(const int16_t *pcm, unsigned int samples, bool stereo)
+{
+	unsigned int i, nb, full, step = stereo ? 2 : 1;
+	int16_t *left, *right;
+	int l, r;
+
+	while (samples) {
+		nb = min_u(samples, 256);
+		samples -= nb;
+
+		left = &stream.buf[0][stream.left];
+		right = &stream.buf[1][stream.left];
+
+		if (stream.mixed) {
+			for (i = 0; i < nb; i++, pcm += step) {
+				l = pcm[0];
+				r = pcm[step - 1];
+				left[i] = clamp16((l * stream.vol[0][0]
+						   + r * stream.vol[1][0]) >> 7);
+				right[i] = clamp16((l * stream.vol[0][1]
+						    + r * stream.vol[1][1]) >> 7);
+			}
+		} else {
+			for (i = 0; i < nb; i++, pcm += step) {
+				left[i] = pcm[0];
+				right[i] = pcm[step - 1];
+			}
+		}
+
+		nb += stream.left;
+		full = nb & ~15;
+		stream.left = nb & 15;
+
+		if (full) {
+			stream_write_buf(full);
+			for (i = 0; i < 2; i++)
+				memcpy(stream.buf[i], &stream.buf[i][full],
+				       stream.left * 2);
+		}
+	}
+}
+
+static void stream_play(const int16_t *pcm, unsigned int samples,
+			unsigned int rate, bool stereo, bool xa)
+{
+	unsigned int lead;
+	bool start;
+
+	if (rate != stream.rate || xa != stream.xa)
+		stream_stop();
+
+	stream_check();
+	start = !stream.playing;
+
+	if (start) {
+		/* Start with some silence, so that the data that follows can
+		 * be late */
+		lead = (rate / 12) & ~15;
+		stream.rate = rate;
+		stream.xa = xa;
+		stream.write = 0;
+		stream.left = 0;
+		stream.fill = lead;
+		stream.target = lead + samples;
+		stream.error = 0;
+
+		stream_silence(0, lead);
+		stream.write = lead;
+	} else if (stream.fill + samples + 32 > STREAM_SAMPLES) {
+		return;
+	}
+
+	stream.silenced = false;
+	stream_copy(pcm, samples, stereo);
+	stream.fill += samples;
+
+	if (start)
+		stream_start();
+	else
+		stream.error += (int)(stream.fill - stream.target)
+			- stream.error / 16;
+}
+
+static void stream_init(void)
+{
+	unsigned int i;
+
+	stream.playing = false;
+	stream.pitch = 0xffff;
+	stream.level[0] = stream.level[1] = LEVEL_UNKNOWN;
+	stream.cycles = stream.ns = 0.0f;
+	stream.last_ns = timer_ns_gettime64();
+	stream.last_cycles = 0;
+	stream.vol[0][0] = stream.vol[1][1] = 0x80;
+	stream.vol[0][1] = stream.vol[1][0] = 0;
+	stream_set_volumes();
+
+	for (i = STREAM_CHN; i < STREAM_CHN + 2; i++) {
+		hw_write(i, CHN_ENV1, 0x1f);
+		hw_write(i, CHN_ENV2, 0x1f);
+		hw_write(i, CHN_LFO, 0);
+		hw_write(i, CHN_DSP, 0);
+		hw_write(i, CHN_PAN, i == STREAM_CHN ? 0xf1f : 0xf0f);
+	}
+}
+
 /* Voices */
 
 static void voice_find_segment(struct voice *v, unsigned int block)
@@ -1042,6 +1373,7 @@ static void update(uint32_t cycles)
 
 	if (free_ready != free_count)
 		hw_key_execute();
+	stream_update_hw();
 	g2_unlock(ctx);
 }
 
@@ -1405,8 +1737,10 @@ void SPUwriteRegister(unsigned long reg, unsigned short val,
 		break;
 	case H_CDLeft:
 	case H_CDRight:
+		stream_set_volumes();
 		if (cdda_cb)
 			cdda_cb((reg - H_CDLeft) / 2, val);
+		schedule(cycles, UPDATE_SAMPLES / 2);
 		break;
 	default:
 		break;
@@ -1458,8 +1792,10 @@ void SPUasync(unsigned int cycle, unsigned int flags)
 
 	flush_writes();
 	time_sync(cycle);
-	if (flags & 1)
+	if (flags & 1) {
 		stop_drained();
+		stream_frame(cycle);
+	}
 	update(cycle);
 	schedule_next(cycle);
 }
@@ -1510,6 +1846,8 @@ static void init_channels(void)
 	}
 
 	free_count = free_ready = NUM_PAIRS;
+
+	stream_init();
 
 	g2_unlock(ctx);
 }
@@ -1598,6 +1936,7 @@ long SPUfreeze(int mode, SPUFreeze_t *pF, unsigned short **ram,
 		SPUwriteRegister(reg, val, cycles);
 	}
 
+	stream_stop();
 	time_cycles = cycles;
 	keyon_cycles = cycles - RAM_SIZE;
 	blocks_changed(0, NUM_BLOCKS);
@@ -1607,16 +1946,45 @@ long SPUfreeze(int mode, SPUFreeze_t *pF, unsigned short **ram,
 
 void SPUplayADPCMchannel(void *ptr, unsigned int cycles, int is_start)
 {
+	const xa_decode_t *xa = ptr;
+
+	if (!xa || !xa->freq)
+		return;
+
+	if (is_start)
+		stream_stop();
+	if (xa->nsamples)
+		stream_play(xa->pcm, xa->nsamples, xa->freq, xa->stereo,
+			    true);
 }
 
 void SPUsetCDvol(unsigned char ll, unsigned char lr,
 		 unsigned char rl, unsigned char rr, unsigned int cycle)
 {
+	g2_ctx_t ctx;
+
+	stream.vol[0][0] = ll;
+	stream.vol[0][1] = lr;
+	stream.vol[1][0] = rl;
+	stream.vol[1][1] = rr;
+	stream_set_volumes();
+
+	ctx = g2_lock();
+	stream_update_hw();
+	g2_unlock(ctx);
 }
 
 int SPUplayCDDAchannel(short *pcm, int nbytes, unsigned int cycle, int is_start)
 {
-	return -1;
+	if (!pcm || nbytes <= 0)
+		return -1;
+
+	if (is_start)
+		stream_stop();
+
+	stream_play(pcm, nbytes / 4, 44100, true, false);
+
+	return 0;
 }
 
 void SPUregisterCallback(void (*cb)(int))
