@@ -369,7 +369,11 @@ int lightrec_recompiler_add(struct recompiler *rec, struct block *block)
 
 		pc1 = kunseg(block_rec->block->pc);
 		pc2 = kunseg(block->pc);
-		if (pc2 >= pc1 && pc2 < pc1 + block_rec->block->nb_ops * 4) {
+		/* A block that was compiled already won't be requested again if we
+		 * drop it here, as its code can be reached without coming back to
+		 * the main loop. Always queue those. */
+		if (!block->function
+		    && pc2 >= pc1 && pc2 < pc1 + block_rec->block->nb_ops * 4) {
 			/* The block we want to compile is already covered by
 			 * another one in the queue - increment its counter to
 			 * increase its priority */
