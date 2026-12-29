@@ -73,6 +73,56 @@ static void update_ra_register(struct regcache *reg_cache, jit_state_t *_jit,
 	lightrec_free_reg(reg_cache, link_reg);
 }
 
+/* If the target of the branch is known, and its first opcode does not read the
+ * register written by the load in the delay slot, the load delay can be ignored.
+ * In that case, write the loaded value to its register and return true. */
+static bool lightrec_skip_ds_check(struct lightrec_cstate *state,
+				   const struct block *block, u32 pc, u8 rt)
+{
+	const struct lightrec_mem_map *map, *maps = state->state->maps;
+	struct regcache *reg_cache = state->reg_cache;
+	jit_state_t *_jit = block->_jit;
+	jit_node_t *to_ds_check = NULL;
+	void *host;
+	u8 reg;
+	u32 op;
+
+	map = lightrec_get_map(state->state, &host, kunseg(pc));
+	if (map != &maps[PSX_MAP_KERNEL_USER_RAM] && map != &maps[PSX_MAP_BIOS])
+		return false;
+
+	op = *(const u32 *)host;
+	if (opcode_reads_register((union code) LE32TOH(op), rt))
+		return false;
+
+	if (map != &maps[PSX_MAP_BIOS]) {
+		/* The target may be overwritten without this block being
+		 * recompiled, so verify that its first opcode is the same. */
+		reg = lightrec_alloc_reg_temp(reg_cache, _jit);
+		jit_movi(reg, (intptr_t)host);
+		jit_ldr_i(reg, reg);
+		to_ds_check = jit_bnei(reg, (s32)op);
+		lightrec_free_reg(reg_cache, reg);
+	}
+
+	if (rt) {
+		reg = lightrec_alloc_reg_in(reg_cache, _jit, REG_TEMP, 0);
+		jit_stxi_i(lightrec_offset(regs.gpr) + (rt << 2),
+			   LIGHTREC_REG_STATE, reg);
+		lightrec_free_reg(reg_cache, reg);
+	}
+
+	lightrec_jump_to_known_eob(state, _jit, pc);
+
+	if (to_ds_check) {
+		jit_patch(to_ds_check);
+		jit_movi(JIT_V1, rt);
+		lightrec_jump_to_ds_check(state, _jit);
+	}
+
+	return true;
+}
+
 static void lightrec_emit_end_of_block(struct lightrec_cstate *state,
 				       const struct block *block, u16 offset,
 				       s8 reg_new_pc, u32 imm, u8 ra_reg,
@@ -122,12 +172,16 @@ static void lightrec_emit_end_of_block(struct lightrec_cstate *state,
 	    && opcode_has_load_delay(ds->c) && !state->no_load_delay) {
 		/* If the delay slot is a load opcode, its target register
 		 * will be written after the first opcode of the target is
-		 * executed. Handle this by jumping to a special section of
-		 * the dispatcher. It expects the loaded value to be in
-		 * REG_TEMP, and the target register number to be in JIT_V1.*/
-		jit_movi(JIT_V1, ds->c.i.rt);
+		 * executed. Unless we know that it makes no difference, handle
+		 * this by jumping to a special section of the dispatcher. It
+		 * expects the loaded value to be in REG_TEMP, and the target
+		 * register number to be in JIT_V1.*/
+		if (reg_new_pc >= 0
+		    || !lightrec_skip_ds_check(state, block, imm, ds->c.i.rt)) {
+			jit_movi(JIT_V1, ds->c.i.rt);
 
-		lightrec_jump_to_ds_check(state, _jit);
+			lightrec_jump_to_ds_check(state, _jit);
+		}
 	} else if (reg_new_pc < 0) {
 		/* We already know the target: we can try to load it directly
 		 * from the code LUT. */
