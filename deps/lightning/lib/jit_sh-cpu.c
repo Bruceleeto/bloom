@@ -3362,9 +3362,6 @@ _ldxi_c(jit_state_t *_jit, jit_uint16_t r0, jit_uint16_t r1, jit_word_t i0)
 	} else if (i0 >= 0 && i0 <= 0xf) {
 		LDDB(r1, i0);
 		movr(r0, _R0);
-	} else if (r0 != r1 && r0 != _R0) {
-		movi(r0, i0);
-		ldxr_c(r0, r0, r1);
 	} else {
 		movi(_R0, i0);
 		ldxr_c(r0, r1, _R0);
@@ -3387,9 +3384,6 @@ _ldxi_s(jit_state_t *_jit, jit_uint16_t r0, jit_uint16_t r1, jit_word_t i0)
 	} else if (i0 >= 0 && i0 <= 0x1f && !(i0 & 0x1)) {
 		LDDW(r1, i0 >> 1);
 		movr(r0, _R0);
-	} else if (r0 != r1 && r0 != _R0) {
-		movi(r0, i0);
-		ldxr_s(r0, r0, r1);
 	} else {
 		movi(_R0, i0);
 		ldxr_s(r0, r1, _R0);
@@ -3411,9 +3405,6 @@ _ldxi_i(jit_state_t *_jit, jit_uint16_t r0, jit_uint16_t r1, jit_word_t i0)
 		}
 	} else if (i0 >= 0 && i0 <= 0x3f && !(i0 & 0x3)) {
 		LDDL(r0, r1, i0 >> 2);
-	} else if (r0 != r1 && r0 != _R0) {
-		movi(r0, i0);
-		ldxr_i(r0, r0, r1);
 	} else {
 		movi(_R0, i0);
 		ldxr_i(r0, r1, _R0);
