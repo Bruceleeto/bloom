@@ -237,6 +237,8 @@ if (ENABLE_THREADED_RENDERER)
 	endif()
 
 	target_link_libraries(libpcsxcore PUBLIC Threads::Threads)
+elseif (GPU_PLUGIN STREQUAL PVR)
+	target_compile_definitions(libpcsxcore PRIVATE HAVE_RENDERER_SIMPLE_CHAIN)
 endif()
 
 option(WITH_FSAA "Enable horizontal anti-aliasing" OFF)

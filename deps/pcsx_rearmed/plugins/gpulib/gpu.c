@@ -980,6 +980,22 @@ long GPUdmaChain(uint32_t *rambase, uint32_t start_addr,
   addr = ld_addr = start_addr & 0xffffff;
   for (count = 0; (addr & 0x800000) == 0; count++)
   {
+#ifdef HAVE_RENDERER_SIMPLE_CHAIN
+    if (!progress_addr && !gpu.cmd_len && !gpu.dma.h && !gpu.frameskip.active
+        && !gpu_async_enabled(&gpu)) {
+      uint32_t first = addr;
+
+      // let the renderer handle the nodes with a single primitive
+      addr = renderer_do_simple_chain(rambase, addr, &cpu_cycles_sum, &cpu_cycles_last);
+      if (addr != first) {
+        gpu.state.fb_dirty_display_area |= gpu.state.draw_display_intersect;
+        gpu.state.fb_dirty = 1;
+        if (addr & 0x800000)
+          break;
+      }
+    }
+#endif
+
     list = rambase + (addr & 0x1fffff) / 4;
     len = LE32TOH(list[0]) >> 24;
     addr = LE32TOH(list[0]) & 0xffffff;

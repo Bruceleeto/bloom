@@ -152,6 +152,8 @@ void renderer_flush_queues(void);
 void renderer_set_interlace(int enable, int is_odd);
 void renderer_set_config(const struct rearmed_cbs *config);
 void renderer_notify_screen_change(const struct psx_gpu_screen *screen);
+uint32_t renderer_do_simple_chain(uint32_t *rambase, uint32_t addr,
+                                  int *cycles_sum, int *cycles_last);
 
 int  vout_init(void);
 int  vout_finish(void);

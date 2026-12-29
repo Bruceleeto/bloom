@@ -3507,6 +3507,83 @@ out:
 	return list - list_start;
 }
 
+/* Draw the nodes of a DMA chain that contain exactly one polygon or rectangle,
+ * which is most of them. Stop at the first one that contains anything else and
+ * return its address, or the end marker. The cycles are those that GPUdmaChain()
+ * and renderer_do_cmd_list() would have counted. */
+__pvr __noinline
+uint32_t renderer_do_simple_chain(uint32_t *rambase, uint32_t addr,
+				  int *cycles_sum, int *cycles_last)
+{
+	int sum = *cycles_sum + *cycles_last, last = *cycles_last;
+	unsigned int count = 0, loop_count = 32;
+	uint32_t loop_addr = addr, *node, len, next, cmd;
+
+	if (!pvr_can_draw_now())
+		return addr;
+
+	do {
+		node = rambase + (addr & 0x1fffff) / 4;
+		len = node[0] >> 24;
+		next = node[0] & 0xffffff;
+
+		__builtin_prefetch(rambase + (next & 0x1fffff) / 4);
+
+		if (len) {
+			cmd = node[1] >> 24;
+
+			if (len != cmd_lengths[cmd] + 1u)
+				break;
+
+			switch (cmd >> 3) {
+			case 0x20 >> 3:
+			case 0x28 >> 3:
+				last = (cmd & 0x04) ? gput_poly_base_t() : gput_poly_base();
+				break;
+			case 0x30 >> 3:
+			case 0x38 >> 3:
+				last = (cmd & 0x04) ? gput_poly_base_gt() : gput_poly_base_g();
+				break;
+			case 0x60 >> 3:
+				last = gput_sprite(node[(cmd & 0x04) ? 4 : 3] & 0xffff,
+						   node[(cmd & 0x04) ? 4 : 3] >> 16);
+				break;
+			case 0x70 >> 3:
+				last = gput_sprite(8, 8);
+				break;
+			case 0x78 >> 3:
+				last = gput_sprite(16, 16);
+				break;
+			default:
+				goto out;
+			}
+
+			draw_gpu_command(&node[1], cmd, 0);
+			sum += 5 + len + last;
+		}
+
+		sum += 10;
+		addr = next;
+
+		/* Is the chain a loop? */
+		if (unlikely(addr == loop_addr)) {
+			addr = 0xffffff;
+			break;
+		}
+
+		if (unlikely(++count == loop_count)) {
+			loop_addr = addr;
+			loop_count *= 2;
+		}
+	} while (!(addr & 0x800000));
+
+out:
+	*cycles_sum = sum - last;
+	*cycles_last = last;
+
+	return addr;
+}
+
 static void reset_texture_page(struct texture_page *page)
 {
 	if (page->tex) {
