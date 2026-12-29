@@ -235,6 +235,24 @@ void MyMenu::populate_dft()
 	m_cursel = 0;
 }
 
+/* Whether the given .bin file belongs to a .cue, .ccd or .mds file of the same
+ * directory, in which case that file is the one to list */
+static bool hasTrackSheet(const std::set<fs::path>& files, const fs::path& file)
+{
+	if (file.extension() != ".bin")
+		return false;
+
+	std::string name = file.stem().string();
+	std::string base = name.substr(0, name.rfind(" (Track "));
+
+	for (const char *ext : { ".cue", ".ccd", ".mds" }) {
+		if (files.count(name + ext) || files.count(base + ext))
+			return true;
+	}
+
+	return false;
+}
+
 void MyMenu::populate(fs::path path, bool back)
 {
 	float dx = back ? 1.0f : -1.0f;
@@ -269,6 +287,7 @@ void MyMenu::populate(fs::path path, bool back)
 			const std::string& ext = filepath.extension();
 
 			if (ext != ".iso"
+			    && ext != ".bin"
 			    && ext != ".cue"
 			    && ext != ".ccd"
 			    && ext != ".exe"
@@ -306,6 +325,9 @@ void MyMenu::populate(fs::path path, bool back)
 	}
 
 	for (fs::path filepath : fileset) {
+		if (hasTrackSheet(fileset, filepath))
+			continue;
+
 		addEntry(std::make_shared<PathLabel>(m_font, filepath,
 						     true, m_font_size));
 	}
