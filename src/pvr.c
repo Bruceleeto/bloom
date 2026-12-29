@@ -2521,17 +2521,346 @@ static inline bool pvr_clip_test(void)
 		|| pvr.draw_y2 != gpu.screen.vres;
 }
 
+__pvr __noinline
+static void process_gpu_command(const union PacketBuffer *pbuffer,
+				uint32_t cmd, unsigned int len_polyline)
+{
+	bool multicolor, multiple, semi_trans, textured, raw_tex;
+	enum blending_mode blending_mode;
+	struct poly poly;
+	uint16_t draw_x, draw_y;
+	bool draw_updated;
+
+	multicolor = cmd & 0x10;
+	multiple = cmd & 0x08;
+	textured = cmd & 0x04;
+	semi_trans = cmd & 0x02;
+	raw_tex = cmd & 0x01;
+
+	blending_mode = semi_trans ? pvr.blending_mode : BLENDING_MODE_NONE;
+
+	switch (cmd >> 5) {
+	case 0x0:
+		switch (cmd) {
+		case 0x02:
+			cmd_clear_image(pbuffer);
+			break;
+
+		default:
+			/* VRAM access commands, or NOP */
+			break;
+		}
+		break;
+
+	case 0x7:
+		switch (cmd) {
+		case 0xe1:
+			/* Set texture page */
+			pvr.gp1 = (pvr.gp1 & ~0x7ff) | (pbuffer->U4[0] & 0x7ff);
+
+			pvr.settings.bpp = (enum texture_bpp)((pvr.gp1 >> 7) & 0x3);
+			pvr.blending_mode = (enum blending_mode)((pvr.gp1 >> 5) & 0x3);
+			pvr.page_x = pvr.gp1 & 0xf;
+			pvr.page_y = pvr.gp1 >> 4;
+			break;
+
+		case 0xe2:
+			/* TODO: Set texture window */
+			pvr.settings.mask_x = pbuffer->U4[0];
+			pvr.settings.mask_y = pbuffer->U4[0] >> 5;
+			pvr.settings.offt_x = pbuffer->U4[0] >> 10;
+			pvr.settings.offt_y = pbuffer->U4[0] >> 15;
+			break;
+
+		case 0xe3:
+			/* Set top-left corner of drawing area */
+			draw_x = pbuffer->U4[0] & 0x3ff;
+			draw_y = (pbuffer->U4[0] >> 10) & 0x1ff;
+			draw_updated = draw_x - pvr.start_x != pvr.draw_x1
+				|| draw_y - pvr.start_y != pvr.draw_y1;
+
+			pvr.draw_x1 = draw_x - pvr.start_x;
+			pvr.draw_y1 = draw_y - pvr.start_y;
+
+			if (WITH_CLIPPING) {
+				pvr.clip_test = pvr_clip_test();
+
+				if (!pvr.new_frame && draw_updated)
+					pvr_add_clip(pvr.zoffset++);
+			}
+			break;
+
+		case 0xe4:
+			/* Set bottom-right corner of drawing area */
+			draw_x = (pbuffer->U4[0] & 0x3ff) + 1;
+			draw_y = ((pbuffer->U4[0] >> 10) & 0x1ff) + 1;
+			draw_updated = draw_x - pvr.start_x != pvr.draw_x2
+				|| draw_y - pvr.start_y != pvr.draw_y2;
+
+			pvr.draw_x2 = draw_x - pvr.start_x;
+			pvr.draw_y2 = draw_y - pvr.start_y;
+
+			if (WITH_CLIPPING) {
+				pvr.clip_test = pvr_clip_test();
+
+				if (!pvr.new_frame && draw_updated)
+					pvr_add_clip(pvr.zoffset++);
+			}
+			break;
+
+		case 0xe5:
+			/* Set drawing offsets */
+			pvr.draw_dx = ((int32_t)pbuffer->U4[0] << 21) >> 21;
+			pvr.draw_dy = ((int32_t)pbuffer->U4[0] << 10) >> 21;
+			pvr.draw_offt_x = pvr.draw_dx - pvr.start_x + gpu.screen.x;
+			pvr.draw_offt_y = pvr.draw_dy - pvr.start_y + gpu.screen.y;
+			if (0)
+				pvr_printf("Set drawing offsets to %dx%d\n",
+					   pvr.draw_dx, pvr.draw_dy);
+			break;
+
+		case 0xe6:
+			/* VRAM mask settings */
+			pvr.set_mask = !!(pbuffer->U4[0] & 0x1);
+			pvr.check_mask = !!(pbuffer->U4[0] & 0x2);
+			break;
+
+		default:
+			break;
+		}
+		break;
+
+	case 4:
+	case 5:
+	case 6:
+		/* VRAM access commands */
+		break;
+
+	case 0x1: {
+		/* Monochrome/shaded non-textured polygon */
+		int16_t x, x_min = INT16_MAX, x_max = INT16_MIN;
+		int16_t y, y_min = INT16_MAX, y_max = INT16_MIN;
+		unsigned int i, nb = 3 + !!multiple;
+		const uint32_t *buf = pbuffer->U4;
+		uint32_t texcoord[4];
+		uint16_t texpage;
+		bool bright = false;
+		uint32_t val;
+
+		poly_alloc_cache(&poly);
+
+		poly = (struct poly){
+			.colors = { 0xffffff },
+		};
+
+		if (textured)
+			poly.flags |= POLY_TEXTURED;
+		if (multiple)
+			poly.flags |= POLY_4VERTEX;
+
+		if (textured && raw_tex && !multicolor) {
+			/* Skip color */
+			buf++;
+		}
+
+		#pragma GCC unroll 1
+		for (i = 0; i < nb; i++) {
+			if (!(textured && raw_tex) && (i == 0 || multicolor)) {
+				/* BGR->RGB swap */
+				poly.colors[i] = __builtin_bswap32(*buf++) >> 8;
+
+				if (textured) {
+					bright |= (poly.colors[i] & 0xff) > 0x80
+						|| (poly.colors[i] & 0xff00) > 0x8000
+						|| (poly.colors[i] & 0xff0000) > 0x800000;
+				}
+			} else {
+				if (textured && raw_tex && multicolor)
+					buf++;
+
+				poly.colors[i] = poly.colors[0];
+			}
+
+			val = *buf++;
+			x = val;
+			y = val >> 16;
+
+			if (x < x_min)
+				x_min = x;
+			if (x > x_max)
+				x_max = x;
+			if (y < y_min)
+				y_min = y;
+			if (y > y_max)
+				y_max = y;
+
+			poly.coords[i].x = x_to_xoffset(x);
+			poly.coords[i].y = y_to_yoffset(y);
+
+			if (textured) {
+				texcoord[i] = *buf++;
+				poly.coords[i].u = (uint8_t)texcoord[i];
+				poly.coords[i].v = (uint8_t)(texcoord[i] >> 8);
+			}
+		}
+
+		if (x_max - x_min >= 1024 || y_max - y_min >= 512) {
+			/* Poly is too big */
+			break;
+		}
+
+		if (textured && !raw_tex && !bright) {
+			for (i = 0; i < nb; i++)
+				poly.colors[i] = get_tex_vertex_color(poly.colors[i]);
+		}
+
+		if (textured) {
+			texpage = texcoord[1] >> 16;
+
+			poly.clut = (texcoord[0] >> 16) & 0x7fff;
+			poly.bpp = (texpage >> 7) & 0x3;
+			poly.texpage_id = texpage & 0x1f;
+
+			if (semi_trans)
+				blending_mode = (enum blending_mode)((texpage >> 5) & 0x3);
+		}
+
+		poly.blending_mode = blending_mode;
+
+		if (bright)
+			poly.flags |= POLY_BRIGHT;
+
+		process_poly(&poly, textured);
+		break;
+	}
+
+	case 0x2: {
+		/* Monochrome/shaded line */
+		const uint32_t *buf = pbuffer->U4;
+		uint32_t oldcolor, color, val;
+		int16_t x, y, oldx, oldy;
+		unsigned int i;
+
+		/* BGR->RGB swap */
+		color = __builtin_bswap32(*buf++) >> 8;
+		oldcolor = color;
+
+		val = *buf++;
+		oldx = x_to_xoffset((int16_t)val);
+		oldy = y_to_yoffset((int16_t)(val >> 16));
+
+		for (i = 0; i < len_polyline - 1; i++) {
+			if (multicolor)
+				color = __builtin_bswap32(*buf++) >> 8;
+
+			val = *buf++;
+			x = x_to_xoffset((int16_t)val);
+			y = y_to_yoffset((int16_t)(val >> 16));
+
+			if (oldx > x)
+				draw_line(x, y, color, oldx, oldy, oldcolor, blending_mode);
+			else
+				draw_line(oldx, oldy, oldcolor, x, y, color, blending_mode);
+
+			oldx = x;
+			oldy = y;
+			oldcolor = color;
+		}
+		break;
+	}
+
+	case 0x3: {
+		/* Monochrome rectangle */
+		uint16_t w, h, x0, y0, x1, y1;
+		bool bright = false;
+		uint32_t color;
+		uint16_t flags = POLY_4VERTEX;
+
+		if (!textured || !raw_tex) {
+			/* BGR->RGB swap */
+			color = __builtin_bswap32(pbuffer->U4[0]) >> 8;
+		} else {
+			color = 0xffffff;
+		}
+
+		if (textured && !raw_tex) {
+			bright = (color & 0xff) > 0x80
+				|| (color & 0xff00) > 0x8000
+				|| (color & 0xff0000) > 0x800000;
+
+			if (!bright)
+				color = get_tex_vertex_color(color);
+		}
+
+		x0 = (int16_t)pbuffer->U4[1];
+		y0 = (int16_t)(pbuffer->U4[1] >> 16);
+
+		if ((cmd & 0x18) == 0x18) {
+			w = 16;
+			h = 16;
+		} else if (cmd & 0x10) {
+			w = 8;
+			h = 8;
+		} else if (cmd & 0x08) {
+			w = 1;
+			h = 1;
+		} else {
+			w = pbuffer->U2[4 + 2 * !!textured];
+			h = pbuffer->U2[5 + 2 * !!textured];
+		}
+
+		x1 = x_to_xoffset(x0 + w);
+		x0 = x_to_xoffset(x0);
+		y1 = y_to_yoffset(y0 + h);
+		y0 = y_to_yoffset(y0);
+
+		poly_alloc_cache(&poly);
+
+		if (bright)
+			flags |= POLY_BRIGHT;
+		if (textured)
+			flags |= POLY_TEXTURED;
+
+		poly = (struct poly){
+			.blending_mode = blending_mode,
+			.colors = { color, color, color, color },
+			.coords = {
+				[0] = { .x = x1, .y = y0 },
+				[1] = { .x = x0, .y = y0 },
+				[2] = { .x = x1, .y = y1 },
+				[3] = { .x = x0, .y = y1 },
+			},
+			.flags = flags,
+		};
+
+		if (textured) {
+			poly.bpp = pvr.settings.bpp;
+			poly.texpage_id = pvr.page_y * 16 + pvr.page_x;
+			poly.clut = pbuffer->U2[5] & 0x7fff;
+
+			poly.coords[1].u = poly.coords[3].u = pbuffer->U1[8];
+			poly.coords[0].u = poly.coords[2].u = pbuffer->U1[8] + w;
+
+			poly.coords[0].v = poly.coords[1].v = pbuffer->U1[9];
+			poly.coords[2].v = poly.coords[3].v = pbuffer->U1[9] + h;
+		}
+
+		process_poly(&poly, textured);
+		break;
+	}
+
+	default:
+		pvr_printf("Unhandled GPU CMD: 0x%lx\n", cmd);
+		break;
+	}
+}
+
 __pvr
 static void process_gpu_commands(void)
 {
-	bool multicolor, multiple, semi_trans, textured, raw_tex;
 	unsigned int cmd_offt, len_polyline = 0;
 	const union PacketBuffer *pbuffer;
-	enum blending_mode blending_mode;
-	struct poly poly;
 	uint32_t cmd, len;
-	uint16_t draw_x, draw_y;
-	bool draw_updated;
 
 	for (cmd_offt = 0; cmd_offt < pvr.cmdbuf_offt; cmd_offt += 1 + len) {
 		pbuffer = (const union PacketBuffer *)&cmdbuf[cmd_offt];
@@ -2539,18 +2868,12 @@ static void process_gpu_commands(void)
 		cmd = pbuffer->U4[0] >> 24;
 		len = cmd_lengths[cmd];
 
-		multicolor = cmd & 0x10;
-		multiple = cmd & 0x08;
-		textured = cmd & 0x04;
-		semi_trans = cmd & 0x02;
-		raw_tex = cmd & 0x01;
-
 		if (unlikely((cmd >> 5) == 0x2)) {
-			if (unlikely(multiple)) {
+			if (unlikely(cmd & 0x08)) {
 				len_polyline = get_line_length((uint32_t *)pbuffer,
 							       (uint32_t *)0xffffffff,
-							       multicolor);
-				len += (len_polyline - 2) << !!multicolor;
+							       cmd & 0x10);
+				len += (len_polyline - 2) << !!(cmd & 0x10);
 			} else {
 				len_polyline = 2;
 			}
@@ -2558,322 +2881,7 @@ static void process_gpu_commands(void)
 
 		dcache_pref_line(&cmdbuf[cmd_offt + 1 + len]);
 
-		blending_mode = semi_trans ? pvr.blending_mode : BLENDING_MODE_NONE;
-
-		switch (cmd >> 5) {
-		case 0x0:
-			switch (cmd) {
-			case 0x02:
-				cmd_clear_image(pbuffer);
-				break;
-
-			default:
-				/* VRAM access commands, or NOP */
-				break;
-			}
-			break;
-
-		case 0x7:
-			switch (cmd) {
-			case 0xe1:
-				/* Set texture page */
-				pvr.gp1 = (pvr.gp1 & ~0x7ff) | (pbuffer->U4[0] & 0x7ff);
-
-				pvr.settings.bpp = (enum texture_bpp)((pvr.gp1 >> 7) & 0x3);
-				pvr.blending_mode = (enum blending_mode)((pvr.gp1 >> 5) & 0x3);
-				pvr.page_x = pvr.gp1 & 0xf;
-				pvr.page_y = pvr.gp1 >> 4;
-				break;
-
-			case 0xe2:
-				/* TODO: Set texture window */
-				pvr.settings.mask_x = pbuffer->U4[0];
-				pvr.settings.mask_y = pbuffer->U4[0] >> 5;
-				pvr.settings.offt_x = pbuffer->U4[0] >> 10;
-				pvr.settings.offt_y = pbuffer->U4[0] >> 15;
-				break;
-
-			case 0xe3:
-				/* Set top-left corner of drawing area */
-				draw_x = pbuffer->U4[0] & 0x3ff;
-				draw_y = (pbuffer->U4[0] >> 10) & 0x1ff;
-				draw_updated = draw_x - pvr.start_x != pvr.draw_x1
-					|| draw_y - pvr.start_y != pvr.draw_y1;
-
-				pvr.draw_x1 = draw_x - pvr.start_x;
-				pvr.draw_y1 = draw_y - pvr.start_y;
-
-				if (WITH_CLIPPING) {
-					pvr.clip_test = pvr_clip_test();
-
-					if (!pvr.new_frame && draw_updated)
-						pvr_add_clip(pvr.zoffset++);
-				}
-				break;
-
-			case 0xe4:
-				/* Set bottom-right corner of drawing area */
-				draw_x = (pbuffer->U4[0] & 0x3ff) + 1;
-				draw_y = ((pbuffer->U4[0] >> 10) & 0x1ff) + 1;
-				draw_updated = draw_x - pvr.start_x != pvr.draw_x2
-					|| draw_y - pvr.start_y != pvr.draw_y2;
-
-				pvr.draw_x2 = draw_x - pvr.start_x;
-				pvr.draw_y2 = draw_y - pvr.start_y;
-
-				if (WITH_CLIPPING) {
-					pvr.clip_test = pvr_clip_test();
-
-					if (!pvr.new_frame && draw_updated)
-						pvr_add_clip(pvr.zoffset++);
-				}
-				break;
-
-			case 0xe5:
-				/* Set drawing offsets */
-				pvr.draw_dx = ((int32_t)pbuffer->U4[0] << 21) >> 21;
-				pvr.draw_dy = ((int32_t)pbuffer->U4[0] << 10) >> 21;
-				pvr.draw_offt_x = pvr.draw_dx - pvr.start_x + gpu.screen.x;
-				pvr.draw_offt_y = pvr.draw_dy - pvr.start_y + gpu.screen.y;
-				if (0)
-					pvr_printf("Set drawing offsets to %dx%d\n",
-						   pvr.draw_dx, pvr.draw_dy);
-				break;
-
-			case 0xe6:
-				/* VRAM mask settings */
-				pvr.set_mask = !!(pbuffer->U4[0] & 0x1);
-				pvr.check_mask = !!(pbuffer->U4[0] & 0x2);
-				break;
-
-			default:
-				break;
-			}
-			break;
-
-		case 4:
-		case 5:
-		case 6:
-			/* VRAM access commands */
-			break;
-
-		case 0x1: {
-			/* Monochrome/shaded non-textured polygon */
-			int16_t x, x_min = INT16_MAX, x_max = INT16_MIN;
-			int16_t y, y_min = INT16_MAX, y_max = INT16_MIN;
-			unsigned int i, nb = 3 + !!multiple;
-			const uint32_t *buf = pbuffer->U4;
-			uint32_t texcoord[4];
-			uint16_t texpage;
-			bool bright = false;
-			uint32_t val;
-
-			poly_alloc_cache(&poly);
-
-			poly = (struct poly){
-				.colors = { 0xffffff },
-			};
-
-			if (textured)
-				poly.flags |= POLY_TEXTURED;
-			if (multiple)
-				poly.flags |= POLY_4VERTEX;
-
-			if (textured && raw_tex && !multicolor) {
-				/* Skip color */
-				buf++;
-			}
-
-			#pragma GCC unroll 1
-			for (i = 0; i < nb; i++) {
-				if (!(textured && raw_tex) && (i == 0 || multicolor)) {
-					/* BGR->RGB swap */
-					poly.colors[i] = __builtin_bswap32(*buf++) >> 8;
-
-					if (textured) {
-						bright |= (poly.colors[i] & 0xff) > 0x80
-							|| (poly.colors[i] & 0xff00) > 0x8000
-							|| (poly.colors[i] & 0xff0000) > 0x800000;
-					}
-				} else {
-					if (textured && raw_tex && multicolor)
-						buf++;
-
-					poly.colors[i] = poly.colors[0];
-				}
-
-				val = *buf++;
-				x = val;
-				y = val >> 16;
-
-				if (x < x_min)
-					x_min = x;
-				if (x > x_max)
-					x_max = x;
-				if (y < y_min)
-					y_min = y;
-				if (y > y_max)
-					y_max = y;
-
-				poly.coords[i].x = x_to_xoffset(x);
-				poly.coords[i].y = y_to_yoffset(y);
-
-				if (textured) {
-					texcoord[i] = *buf++;
-					poly.coords[i].u = (uint8_t)texcoord[i];
-					poly.coords[i].v = (uint8_t)(texcoord[i] >> 8);
-				}
-			}
-
-			if (x_max - x_min >= 1024 || y_max - y_min >= 512) {
-				/* Poly is too big */
-				break;
-			}
-
-			if (textured && !raw_tex && !bright) {
-				for (i = 0; i < nb; i++)
-					poly.colors[i] = get_tex_vertex_color(poly.colors[i]);
-			}
-
-			if (textured) {
-				texpage = texcoord[1] >> 16;
-
-				poly.clut = (texcoord[0] >> 16) & 0x7fff;
-				poly.bpp = (texpage >> 7) & 0x3;
-				poly.texpage_id = texpage & 0x1f;
-
-				if (semi_trans)
-					blending_mode = (enum blending_mode)((texpage >> 5) & 0x3);
-			}
-
-			poly.blending_mode = blending_mode;
-
-			if (bright)
-				poly.flags |= POLY_BRIGHT;
-
-			process_poly(&poly, textured);
-			break;
-		}
-
-		case 0x2: {
-			/* Monochrome/shaded line */
-			const uint32_t *buf = pbuffer->U4;
-			uint32_t oldcolor, color, val;
-			int16_t x, y, oldx, oldy;
-			unsigned int i;
-
-			/* BGR->RGB swap */
-			color = __builtin_bswap32(*buf++) >> 8;
-			oldcolor = color;
-
-			val = *buf++;
-			oldx = x_to_xoffset((int16_t)val);
-			oldy = y_to_yoffset((int16_t)(val >> 16));
-
-			for (i = 0; i < len_polyline - 1; i++) {
-				if (multicolor)
-					color = __builtin_bswap32(*buf++) >> 8;
-
-				val = *buf++;
-				x = x_to_xoffset((int16_t)val);
-				y = y_to_yoffset((int16_t)(val >> 16));
-
-				if (oldx > x)
-					draw_line(x, y, color, oldx, oldy, oldcolor, blending_mode);
-				else
-					draw_line(oldx, oldy, oldcolor, x, y, color, blending_mode);
-
-				oldx = x;
-				oldy = y;
-				oldcolor = color;
-			}
-			break;
-		}
-
-		case 0x3: {
-			/* Monochrome rectangle */
-			uint16_t w, h, x0, y0, x1, y1;
-			bool bright = false;
-			uint32_t color;
-			uint16_t flags = POLY_4VERTEX;
-
-			if (!textured || !raw_tex) {
-				/* BGR->RGB swap */
-				color = __builtin_bswap32(pbuffer->U4[0]) >> 8;
-			} else {
-				color = 0xffffff;
-			}
-
-			if (textured && !raw_tex) {
-				bright = (color & 0xff) > 0x80
-					|| (color & 0xff00) > 0x8000
-					|| (color & 0xff0000) > 0x800000;
-
-				if (!bright)
-					color = get_tex_vertex_color(color);
-			}
-
-			x0 = (int16_t)pbuffer->U4[1];
-			y0 = (int16_t)(pbuffer->U4[1] >> 16);
-
-			if ((cmd & 0x18) == 0x18) {
-				w = 16;
-				h = 16;
-			} else if (cmd & 0x10) {
-				w = 8;
-				h = 8;
-			} else if (cmd & 0x08) {
-				w = 1;
-				h = 1;
-			} else {
-				w = pbuffer->U2[4 + 2 * !!textured];
-				h = pbuffer->U2[5 + 2 * !!textured];
-			}
-
-			x1 = x_to_xoffset(x0 + w);
-			x0 = x_to_xoffset(x0);
-			y1 = y_to_yoffset(y0 + h);
-			y0 = y_to_yoffset(y0);
-
-			poly_alloc_cache(&poly);
-
-			if (bright)
-				flags |= POLY_BRIGHT;
-			if (textured)
-				flags |= POLY_TEXTURED;
-
-			poly = (struct poly){
-				.blending_mode = blending_mode,
-				.colors = { color, color, color, color },
-				.coords = {
-					[0] = { .x = x1, .y = y0 },
-					[1] = { .x = x0, .y = y0 },
-					[2] = { .x = x1, .y = y1 },
-					[3] = { .x = x0, .y = y1 },
-				},
-				.flags = flags,
-			};
-
-			if (textured) {
-				poly.bpp = pvr.settings.bpp;
-				poly.texpage_id = pvr.page_y * 16 + pvr.page_x;
-				poly.clut = pbuffer->U2[5] & 0x7fff;
-
-				poly.coords[1].u = poly.coords[3].u = pbuffer->U1[8];
-				poly.coords[0].u = poly.coords[2].u = pbuffer->U1[8] + w;
-
-				poly.coords[0].v = poly.coords[1].v = pbuffer->U1[9];
-				poly.coords[2].v = poly.coords[3].v = pbuffer->U1[9] + h;
-			}
-
-			process_poly(&poly, textured);
-			break;
-		}
-
-		default:
-			pvr_printf("Unhandled GPU CMD: 0x%lx\n", cmd);
-			break;
-		}
+		process_gpu_command(pbuffer, cmd, len_polyline);
 	}
 
 	pvr.cmdbuf_offt = 0;
