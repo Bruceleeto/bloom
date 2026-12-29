@@ -158,6 +158,33 @@ static void hw_write_word(struct lightrec_state *state,
 	lightrec_transition_from_pcsx(state);
 }
 
+/* Registers that psxHwRead16() / psxHwRead32() read straight from memory: the
+ * memory control, interrupt and DMA registers. Reading one does not depend on
+ * the current cycle, and cannot raise an interrupt. */
+static bool hw_reg_is_plain(u32 mem)
+{
+	return mem - 0x1f801000 < 0x40 || mem - 0x1f801060 < 0xa0;
+}
+
+static bool hw_reg_is_rcnt(u32 mem)
+{
+	return mem - 0x1f801100 < 0x30 && !(mem & 0x3) && (mem & 0xc) != 0xc;
+}
+
+/* Reading a root counter requires the current cycle, but does not reschedule
+ * any event nor raise an interrupt, so a full transition is not needed. */
+static u16 hw_read_rcnt(struct lightrec_state *state, u32 mem)
+{
+	u32 cycle = psxRegs.cycle;
+	u16 val;
+
+	psxRegs.cycle += lightrec_current_cycle_count(state) / 1024;
+	val = psxHwRead16(&psxRegs, mem);
+	psxRegs.cycle = cycle;
+
+	return val;
+}
+
 static u8 hw_read_byte(struct lightrec_state *state, u32 op, void *host, u32 mem)
 {
 	u8 val;
@@ -176,6 +203,11 @@ static u16 hw_read_half(struct lightrec_state *state,
 {
 	u16 val;
 
+	if (hw_reg_is_plain(mem))
+		return psxHu16(mem);
+	if (hw_reg_is_rcnt(mem))
+		return hw_read_rcnt(state, mem);
+
 	lightrec_transition_to_pcsx(state);
 
 	val = psxHwRead16(&psxRegs, mem);
@@ -190,6 +222,11 @@ static u32 hw_read_word(struct lightrec_state *state,
 {
 	static u32 old_cycle, oldold_cycle, old_gpusr;
 	u32 val, diff;
+
+	if (hw_reg_is_plain(mem))
+		return psxHu32(mem);
+	if (hw_reg_is_rcnt(mem))
+		return hw_read_rcnt(state, mem);
 
 	lightrec_transition_to_pcsx(state);
 
