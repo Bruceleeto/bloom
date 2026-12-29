@@ -279,7 +279,12 @@ u32 lightrec_rw(struct lightrec_state *state, union code op, u32 base,
 
 	addr = kunseg(base + (s16) op.i.imm);
 
-	map = lightrec_get_map(state, &host, addr);
+	/* Most of the accesses that end up here are for hardware registers */
+	map = &state->maps[PSX_MAP_HW_REGISTERS];
+	if (likely(addr - map->pc < map->length))
+		host = map->address + (addr - map->pc);
+	else
+		map = lightrec_get_map(state, &host, addr);
 	if (!map) {
 		__segfault_cb(state, addr, block);
 		return 0;
