@@ -642,6 +642,15 @@ static inline bool clut_is_outdated(const struct texture_clut *clut, bool bpp4)
 	return false;
 }
 
+/* Where find_texture_codebook() last found the palettes. It is only a hint: what
+ * is there has to be checked. */
+static uint8_t codebook_hints[256];
+
+static inline unsigned int codebook_hint(const struct texture_page *page, uint16_t clut)
+{
+	return (clut ^ (clut >> 6) ^ ((uintptr_t)page >> 4)) & 0xff;
+}
+
 static unsigned int
 find_texture_codebook(struct texture_page *page, uint16_t clut)
 {
@@ -657,8 +666,10 @@ find_texture_codebook(struct texture_page *page, uint16_t clut)
 		pvr_printf("Found %s CLUT at offset %u\n",
 			   (clut & CLUT_IS_MASK) ? "mask" : "normal", i);
 
-		if (likely(!clut_is_outdated(&page4->clut[i], bpp4)))
+		if (likely(!clut_is_outdated(&page4->clut[i], bpp4))) {
+			codebook_hints[codebook_hint(page, clut)] = i;
 			return i;
+		}
 
 		/* We found the palette but it's outdated */
 
@@ -698,6 +709,7 @@ find_texture_codebook(struct texture_page *page, uint16_t clut)
 	pvr_printf("Load CLUT 0x%04hx at offset %u\n", clut, i);
 
 	page4->clut[i].flags = load_palette(page, i, clut, bpp4);
+	codebook_hints[codebook_hint(page, clut)] = i;
 
 	return i;
 }
@@ -1999,22 +2011,6 @@ static void poly_enqueue(pvr_list_t list, const struct poly *poly)
 	}
 }
 
-static void polybuf_render_from_start(void)
-{
-	unsigned int i;
-
-	poly_prefetch(&polybuf[0]);
-
-	for (i = 0; i < pvr.polybuf_cnt_start; i++) {
-		poly_prefetch(&polybuf[i + 1]);
-
-		poly_draw_now(&polybuf[i]);
-		poly_discard(&polybuf[i]);
-	}
-
-	pvr.polybuf_cnt_start = 0;
-}
-
 static void polybuf_render_from_end(void)
 {
 	unsigned int i;
@@ -2234,7 +2230,7 @@ static inline bool poly_is_opaque(struct texture_page *page, const struct poly *
 	return !(to_texture_page_4bpp(page)->clut[poly->codebook].flags & (CLUT_HAS_TR | CLUT_HAS_SEMI));
 }
 
-__pvr __attribute__((optimize(2)))
+__attribute__((optimize(2)))
 static void process_poly(struct poly *poly, bool scissor)
 {
 	bool check_mask, set_mask, noclip;
@@ -2522,7 +2518,7 @@ static inline bool pvr_clip_test(void)
 		|| pvr.draw_y2 != gpu.screen.vres;
 }
 
-__pvr __noinline
+__noinline
 static void process_gpu_command(const union PacketBuffer *pbuffer,
 				uint32_t cmd, unsigned int len_polyline)
 {
@@ -2856,7 +2852,9 @@ static void process_gpu_command(const union PacketBuffer *pbuffer,
 	}
 }
 
-__pvr
+static inline void draw_gpu_command(const uint32_t *list, uint32_t cmd,
+				    unsigned int len_polyline);
+
 static void process_gpu_commands(void)
 {
 	unsigned int cmd_offt, len_polyline = 0;
@@ -2882,10 +2880,469 @@ static void process_gpu_commands(void)
 
 		dcache_pref_line(&cmdbuf[cmd_offt + 1 + len]);
 
-		process_gpu_command(pbuffer, cmd, len_polyline);
+		draw_gpu_command(&cmdbuf[cmd_offt], cmd, len_polyline);
 	}
 
 	pvr.cmdbuf_offt = 0;
+}
+
+/* Same as get_block_mask(), without loops */
+static inline uint64_t get_block_mask_fast(unsigned int umin, unsigned int umax,
+					   unsigned int vmin, unsigned int vmax)
+{
+	uint32_t first, last, columns, lo = 0, hi = 0;
+
+	if (unlikely(umax <= (umin & -64) || vmax <= (vmin & -16)))
+		return 0;
+
+	/* The mask has four bits per row, 64 units wide and 16 high */
+	columns = ((2 << ((umax - 1) / 64)) - (1 << (umin / 64))) * 0x11111111;
+	first = vmin / 16;
+	last = (vmax - 1) / 16;
+
+	if (first < 8)
+		lo = columns & -(1u << (first * 4));
+	if (last < 7)
+		lo &= (1u << (last * 4 + 4)) - 1;
+	if (last >= 8) {
+		hi = columns;
+		if (first > 8)
+			hi &= -(1u << (first * 4 - 32));
+		if (last < 15)
+			hi &= (1u << (last * 4 - 28)) - 1;
+	}
+
+	return ((uint64_t)hi << 32) | lo;
+}
+
+/* Same as pvr_dr_commit(), but without telling the compiler that the whole
+ * memory may have changed */
+static __always_inline void sq_send(const uint32_t *sq)
+{
+	asm volatile("pref @%0" : : "r"(sq), "m"(*(const uint32_t (*)[8])sq));
+}
+
+/* How to convert the texture coordinates of a polygon */
+struct simple_uv {
+	float u_scale, u_offt, v_offt;
+};
+
+/* Send the vertices of a polygon that doesn't use modifier volumes for
+ * clipping. "pos" points to the first position; when textured, each position is
+ * followed by the texture coordinates, either packed as 8-bit values like in
+ * the GPU commands, or as 16-bit values like in struct poly. */
+static __always_inline void
+simple_send_vertices(const uint32_t *pos, unsigned int stride, bool uv16,
+		     int offt_x, int offt_y, const uint32_t *colors,
+		     unsigned int nb, float z, bool textured, bool bright,
+		     struct simple_uv uv)
+{
+	float fw = screen_fw, fh = screen_fh, u, v;
+	uint32_t val, *sq = (uint32_t *)pvr_dr_addr;
+	pvr_vertex_part2_t *vert2;
+	pvr_vertex_t *vert;
+
+	do {
+		sq = (uint32_t *)((uint32_t)sq ^ 32);
+		vert = (pvr_vertex_t *)sq;
+
+		val = pos[0];
+		vert->flags = nb == 1 ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
+		vert->x = (float)((int16_t)val + offt_x) * fw;
+		vert->y = (float)((int16_t)(val >> 16) + offt_y) * fh;
+		vert->z = z;
+
+		if (textured) {
+			val = pos[1];
+			if (uv16) {
+				u = (float)(int)(uint16_t)val;
+				v = (float)(int)(val >> 16);
+			} else {
+				u = (float)(int)(uint8_t)val;
+				v = (float)(int)(uint8_t)(val >> 8);
+			}
+
+			u = u * uv.u_scale + uv.u_offt;
+			v = v * (1.0f / 1024.0f) + uv.v_offt;
+			vert->u = u;
+			vert->v = v;
+		} else {
+			vert->argb0 = *colors;
+			vert->argb1 = 0;
+		}
+
+		vert->argb = *colors;
+		vert->oargb = 0;
+		sq_send(sq);
+
+		if (textured && bright) {
+			sq = (uint32_t *)((uint32_t)sq ^ 32);
+			vert2 = (pvr_vertex_part2_t *)sq;
+			vert2->u1 = u;
+			vert2->v1 = v;
+			vert2->argb = *colors;
+			vert2->oargb = 0;
+			sq_send(sq);
+		}
+
+		pos += stride;
+		colors++;
+	} while (--nb);
+
+	pvr_dr_addr = (uint32_t)sq;
+}
+
+__pvr __noinline
+static void simple_send_header(uint16_t flags, pvr_ptr_t tex,
+			       enum texture_bpp bpp)
+{
+	pvr_poly_hdr_t hdr, *sq_hdr;
+
+	pvr.old_blending_is_none = true;
+	pvr.old_flags = flags;
+	pvr.old_tex = tex;
+
+	sq_hdr = pvr_dr_target();
+
+	if (flags & POLY_TEXTURED) {
+		copy32(&hdr, &poly_textured);
+
+		hdr.m3 = (struct pvr_poly_hdr_mode3){
+			.txr_base = to_pvr_txr_ptr(tex),
+			.nontwiddled = true,
+			.vq_en = true,
+			.pixel_mode = PVR_PIXEL_MODE_ARGB1555,
+		};
+		if (bpp == TEXTURE_8BPP) {
+			hdr.m2.u_size = PVR_UV_SIZE_512;
+			hdr.modifier.m2.u_size = PVR_UV_SIZE_512;
+		}
+		if (flags & POLY_BRIGHT) {
+			hdr.m0.modifier_en = true;
+			hdr.m0.mod_normal = true;
+			hdr.modifier.m3 = hdr.m3;
+		}
+
+		copy32(sq_hdr, &hdr);
+	} else {
+		copy32(sq_hdr, &poly_nontextured);
+	}
+
+	pvr_dr_commit(sq_hdr);
+}
+
+static __always_inline bool simple_needs_header(uint16_t flags, pvr_ptr_t tex)
+{
+	/* The number of vertices has no influence on the header */
+	return !pvr.old_blending_is_none || pvr.old_tex != tex
+		|| ((pvr.old_flags ^ flags) & ~POLY_4VERTEX);
+}
+
+/* Draw the punch-through polygons that were set aside during the frame */
+__pvr __noinline
+static void polybuf_render_from_start(void)
+{
+	const uint16_t simple_flags = POLY_TEXTURED | POLY_NOCLIP;
+	const uint16_t other_flags = POLY_4VERTEX | POLY_BRIGHT;
+	struct poly *poly = polybuf, *end = &polybuf[pvr.polybuf_cnt_start];
+	struct simple_uv uv;
+	unsigned int nb;
+	uint16_t flags;
+	pvr_ptr_t tex;
+	float z;
+
+	poly_prefetch(poly);
+
+	for (; poly != end; poly++) {
+		poly_prefetch(poly + 1);
+
+		flags = poly->flags;
+
+		if (unlikely((flags & ~other_flags) != simple_flags
+			     || poly->blending_mode != BLENDING_MODE_NONE
+			     || poly->bpp == TEXTURE_16BPP
+			     || !(pvr.old_flags & POLY_NOCLIP))) {
+			poly_draw_now(poly);
+			poly_discard(poly);
+			continue;
+		}
+
+		tex = poly->tex + (poly->codebook << (5 + (3 << poly->bpp)));
+		if (simple_needs_header(flags, tex))
+			simple_send_header(flags, tex, poly->bpp);
+
+		nb = (flags & POLY_4VERTEX) ? 4 : 3;
+		z = get_zvalue(poly->zoffset);
+		uv.u_scale = 1.0f / 256.0f;
+		uv.u_offt = COORDS_U_OFFSET;
+		uv.v_offt = (float)(int)get_voffset(poly->bpp, poly->codebook)
+			* (1.0f / 1024.0f) + COORDS_V_OFFSET;
+
+		if (flags & POLY_BRIGHT)
+			simple_send_vertices((const uint32_t *)poly->coords, 2,
+					     true, 0, 0, poly->colors, nb, z,
+					     true, true, uv);
+		else
+			simple_send_vertices((const uint32_t *)poly->coords, 2,
+					     true, 0, 0, poly->colors, nb, z,
+					     true, false, uv);
+
+		poly_discard(poly);
+	}
+
+	pvr.polybuf_cnt_start = 0;
+}
+
+/* Draw a polygon that needs nothing special: fully inside the draw area, opaque
+ * or punch-through, no mask bit, using a 4bpp or 8bpp texture that is already
+ * loaded along with its palette. Return false, with nothing changed, if it isn't
+ * one of these; process_gpu_command() will then handle it. */
+static __always_inline bool poly_draw_simple(const uint32_t *buf, uint32_t cmd,
+					     bool textured)
+{
+	bool multicolor = cmd & 0x10, raw_tex = textured && (cmd & 0x01);
+	unsigned int i, nb = (cmd & 0x08) ? 4 : 3;
+	unsigned int stride = 1 + textured + multicolor;
+	const uint32_t *ptr, *pos = buf + 1;
+	int offt_x = pvr.draw_offt_x, offt_y = pvr.draw_offt_y;
+	uint32_t colors[4], color, val, bright = 0;
+	unsigned int umin = 0xffff, umax = 0, vmin = 0xffff, vmax = 0;
+	unsigned int u, v, offt = 0, bpp = 0, texpage = 0, texpage_id = 0;
+	unsigned int codebook = 0;
+	struct texture_page_4bpp *page4;
+	struct texture_page *page = NULL;
+	uint16_t clut = 0, flags;
+	uint64_t block_mask = 0;
+	pvr_ptr_t tex = NULL;
+	struct simple_uv uv = {};
+	struct poly *poly;
+	int x, y, x1, x2, y1, y2, outside;
+
+	if (!WITH_HYBRID_RENDERING || WITH_BILINEAR)
+		return false;
+
+	if (unlikely(pvr.set_mask || pvr.check_mask || pvr.new_frame))
+		return false;
+
+	x1 = pvr.draw_x1;
+	x2 = pvr.draw_x2;
+	y1 = pvr.draw_y1;
+	y2 = pvr.draw_y2;
+
+	/* A polygon that fits in the draw area may still be too big */
+	if (unlikely(x2 - x1 >= 1024 || y2 - y1 >= 512))
+		return false;
+
+	x1 -= offt_x;
+	x2 -= offt_x;
+	y1 -= offt_y;
+	y2 -= offt_y;
+
+	/* The sign bit gets set if any vertex is outside the draw area */
+	outside = 0;
+	ptr = pos;
+	i = nb;
+	do {
+		val = *ptr;
+		ptr += stride;
+		x = (int16_t)val;
+		y = (int16_t)(val >> 16);
+		outside |= (x - x1) | (x2 - x) | (y - y1) | (y2 - y);
+	} while (--i);
+
+	if (outside < 0)
+		return false;
+
+	flags = POLY_NOCLIP;
+	if (nb == 4)
+		flags |= POLY_4VERTEX;
+
+	if (textured) {
+		ptr = pos + 1;
+		clut = (ptr[0] >> 16) & 0x7fff;
+		texpage = ptr[stride] >> 16;
+
+		i = nb;
+		do {
+			val = *ptr;
+			ptr += stride;
+			u = (uint8_t)val;
+			v = (uint8_t)(val >> 8);
+
+			if (u < umin)
+				umin = u;
+			if (u > umax)
+				umax = u;
+			if (v < vmin)
+				vmin = v;
+			if (v > vmax)
+				vmax = v;
+		} while (--i);
+
+		flags |= POLY_TEXTURED;
+		bpp = (texpage >> 7) & 0x3;
+		texpage_id = texpage & 0x1f;
+
+		if (likely(bpp == TEXTURE_4BPP)) {
+			page = &pvr.textures4[texpage_id].base;
+		} else if (bpp == TEXTURE_8BPP) {
+			/* The page is made of two halves; see process_poly() */
+			offt = umin / 128;
+			if (unlikely(umax == 0 || offt != (umax - 1) / 128))
+				return false;
+
+			offt *= 128;
+			if (offt)
+				texpage_id = (texpage_id + 1) % 32;
+
+			umin = (umin - offt) * 2;
+			umax = (umax - offt) * 2;
+
+			page = &pvr.textures8[texpage_id].base;
+		} else {
+			return false;
+		}
+
+		if (unlikely(!page->tex))
+			return false;
+
+		block_mask = get_block_mask_fast(umin, umax, vmin, vmax);
+		if (unlikely(block_mask & ~page->block_mask))
+			return false;
+
+		page4 = to_texture_page_4bpp(page);
+		codebook = codebook_hints[codebook_hint(page, clut)];
+		if (unlikely(codebook >= page4->nb_cluts
+			     || page4->clut[codebook].clut != clut
+			     || clut_is_outdated(&page4->clut[codebook],
+						 bpp == TEXTURE_4BPP)))
+			return false;
+	}
+
+	if (raw_tex) {
+		colors[0] = colors[1] = colors[2] = colors[3] = 0xffffff;
+	} else {
+		ptr = buf;
+		i = 0;
+		do {
+			/* BGR->RGB swap */
+			color = __builtin_bswap32(*ptr) >> 8;
+			ptr += stride;
+
+			/* Is any of the components above 0x80? */
+			if (textured)
+				bright |= color & ((color & 0x7f7f7f) + 0x7f7f7f);
+			colors[i++] = color;
+		} while (multicolor && i < nb);
+
+		bright &= 0x808080;
+
+		if (textured && !bright) {
+			do {
+				i--;
+				colors[i] = get_tex_vertex_color(colors[i]);
+			} while (i);
+		}
+
+		if (!multicolor)
+			colors[1] = colors[2] = colors[3] = colors[0];
+	}
+
+	if (textured) {
+		if (bright)
+			flags |= POLY_BRIGHT;
+
+		if (bright || (page4->clut[codebook].flags & (CLUT_HAS_TR | CLUT_HAS_SEMI))) {
+			/* Punch-through: it will be drawn at the end of the frame */
+			if (unlikely(pvr.polybuf_cnt_start == pvr.polybuf_cnt_end))
+				return false;
+
+			page->inuse_mask |= block_mask;
+
+			poly = &polybuf[pvr.polybuf_cnt_start++];
+			poly_alloc_cache(poly);
+
+			poly->texpage_id = texpage_id;
+			poly->bpp = bpp;
+			poly->blending_mode = BLENDING_MODE_NONE;
+			poly->flags = flags;
+			poly->clut = clut;
+			poly->zoffset = pvr.zoffset++;
+			poly->codebook = codebook;
+			poly->tex = page->tex;
+
+			for (i = 0; i < nb; i++) {
+				poly->colors[i] = colors[i];
+
+				val = pos[0];
+				poly->coords[i].x = (int16_t)val + offt_x;
+				poly->coords[i].y = (int16_t)(val >> 16) + offt_y;
+
+				val = pos[1];
+				poly->coords[i].u = ((uint8_t)val - offt)
+					<< (bpp == TEXTURE_8BPP);
+				poly->coords[i].v = (uint8_t)(val >> 8);
+				pos += stride;
+			}
+
+			return true;
+		}
+
+		tex = page->tex + (codebook << (5 + (3 << bpp)));
+
+		uv.u_scale = 1.0f / 256.0f;
+		uv.u_offt = COORDS_U_OFFSET;
+		if (bpp == TEXTURE_8BPP) {
+			uv.u_scale = 1.0f / 128.0f;
+			if (offt)
+				uv.u_offt = COORDS_U_OFFSET - 1.0f;
+		}
+		uv.v_offt = (float)(int)get_voffset(bpp, codebook)
+			* (1.0f / 1024.0f) + COORDS_V_OFFSET;
+	}
+
+	if (simple_needs_header(flags, tex)) {
+		if (WITH_CLIPPING && unlikely(!(pvr.old_flags & POLY_NOCLIP)))
+			return false;
+
+		simple_send_header(flags, tex, bpp);
+	}
+
+	if (textured)
+		page->inuse_mask |= block_mask;
+
+	simple_send_vertices(pos, stride, false, offt_x, offt_y, colors, nb,
+			     get_zvalue(pvr.zoffset++), textured, false, uv);
+
+	return true;
+}
+
+__pvr __noinline
+static bool poly_draw_simple_textured(const uint32_t *buf, uint32_t cmd)
+{
+	return poly_draw_simple(buf, cmd, true);
+}
+
+__pvr __noinline
+static bool poly_draw_simple_flat(const uint32_t *buf, uint32_t cmd)
+{
+	return poly_draw_simple(buf, cmd, false);
+}
+
+static inline void draw_gpu_command(const uint32_t *list, uint32_t cmd,
+				    unsigned int len_polyline)
+{
+	/* Polygons without semi-transparency */
+	if ((cmd & 0xe2) == 0x20) {
+		if (likely(cmd & 0x04)) {
+			if (likely(poly_draw_simple_textured(list, cmd)))
+				return;
+		} else if (likely(poly_draw_simple_flat(list, cmd))) {
+			return;
+		}
+	}
+
+	process_gpu_command((const union PacketBuffer *)list, cmd, len_polyline);
 }
 
 /* Whether the commands can be drawn right away. They can't be outside of a frame
@@ -2946,7 +3403,7 @@ int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
 		pbuffer = (const union PacketBuffer *)list;
 
 		if (likely(draw_now)) {
-			process_gpu_command(pbuffer, cmd, len_polyline);
+			draw_gpu_command(list, cmd, len_polyline);
 		} else {
 			if (unlikely(pvr.cmdbuf_offt + len >= __array_size(cmdbuf))) {
 				/* No more space in command buffer?
