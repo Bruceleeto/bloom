@@ -140,12 +140,14 @@ struct texture_page_8bpp {
 	struct texture_page base;
 	unsigned int nb_cluts;
 	struct texture_clut clut[NB_CODEBOOKS_8BPP];
+	uint32_t clut_hash[NB_CODEBOOKS_8BPP];
 };
 
 struct texture_page_4bpp {
 	struct texture_page base;
 	unsigned int nb_cluts;
 	struct texture_clut clut[NB_CODEBOOKS_4BPP];
+	uint32_t clut_hash[NB_CODEBOOKS_4BPP];
 };
 
 enum blending_mode {
@@ -593,6 +595,21 @@ static uint16_t load_palette(struct texture_page *page, unsigned int offset,
 	return flags;
 }
 
+/* Hash the colors of a palette, to find out later whether they changed */
+static uint32_t hash_palette(uint16_t clut, bool bpp4)
+{
+	const uint32_t *palette = (const uint32_t *)clut_get_ptr(clut);
+	unsigned int i, nb = bpp4 ? 16 / 2 : 256 / 2;
+	uint32_t hash = 0;
+
+	for (i = 0; i < nb; i++) {
+		hash = (hash ^ palette[i]) * 0x9e3779b1;
+		hash ^= hash >> 13;
+	}
+
+	return hash;
+}
+
 static inline bool counter_is_older(uint16_t current, uint16_t other)
 {
 	return (uint16_t)(pvr.inval_counter - current)
@@ -657,6 +674,9 @@ find_texture_codebook(struct texture_page *page, uint16_t clut)
 	struct texture_page_4bpp *page4 = to_texture_page_4bpp(page);
 	bool bpp4 = page->settings.bpp == TEXTURE_4BPP;
 	unsigned int codebooks = bpp4 ? NB_CODEBOOKS_4BPP : NB_CODEBOOKS_8BPP;
+	uint32_t *hashes = bpp4 ? page4->clut_hash : to_texture_page_8bpp(page)->clut_hash;
+	bool hashed = false;
+	uint32_t hash = 0;
 	unsigned int i;
 
 	for (i = 0; i < page4->nb_cluts; i++) {
@@ -671,7 +691,18 @@ find_texture_codebook(struct texture_page *page, uint16_t clut)
 			return i;
 		}
 
-		/* We found the palette but it's outdated */
+		/* We found the palette but it's outdated. Something was written
+		 * near it in VRAM, but its colors may still be the same. */
+		if (!hashed) {
+			hash = hash_palette(clut, bpp4);
+			hashed = true;
+		}
+
+		if (hashes[i] == hash) {
+			page4->clut[i].inval_counter = pvr.inval_counter;
+			codebook_hints[codebook_hint(page, clut)] = i;
+			return i;
+		}
 
 		if (!clut_is_used(&page4->clut[i])) {
 			/* If the CLUT has not yet been used for the current
@@ -709,6 +740,7 @@ find_texture_codebook(struct texture_page *page, uint16_t clut)
 	pvr_printf("Load CLUT 0x%04hx at offset %u\n", clut, i);
 
 	page4->clut[i].flags = load_palette(page, i, clut, bpp4);
+	hashes[i] = hashed ? hash : hash_palette(clut, bpp4);
 	codebook_hints[codebook_hint(page, clut)] = i;
 
 	return i;
