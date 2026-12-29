@@ -224,6 +224,7 @@ struct pvr_renderer {
 	int16_t draw_offt_y;
 	int16_t start_x, start_y, view_x, view_y;
 
+	uint32_t in_frame :1;
 	uint32_t new_frame :1;
 	uint32_t has_bg :1;
 
@@ -2887,6 +2888,24 @@ static void process_gpu_commands(void)
 	pvr.cmdbuf_offt = 0;
 }
 
+/* Whether the commands can be drawn right away. They can't be outside of a frame
+ * (on reset, or in 24-bit mode); and if the PVR isn't ready to accept a new scene
+ * yet, it is better to queue them than to wait for it. */
+static bool pvr_can_draw_now(void)
+{
+	if (unlikely(!pvr.in_frame))
+		return false;
+
+	if (unlikely(pvr.new_frame) && pvr_check_ready() < 0)
+		return false;
+
+	/* The commands that were queued until now have to be drawn first */
+	if (unlikely(pvr.cmdbuf_offt))
+		process_gpu_commands();
+
+	return true;
+}
+
 int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
 			 int *cycles_sum_out, int *cycles_last, int *last_cmd)
 {
@@ -2896,7 +2915,8 @@ int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
 	uint32_t *list_start = list;
 	uint32_t *list_end = list + list_len;
 	const union PacketBuffer *pbuffer;
-	unsigned int i, len_polyline;
+	unsigned int i, len_polyline = 0;
+	bool draw_now = pvr_can_draw_now();
 
 	for (; list < list_end; list += 1 + len)
 	{
@@ -2923,16 +2943,20 @@ int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
 			break;
 		}
 
-		if (unlikely(pvr.cmdbuf_offt + len >= __array_size(cmdbuf))) {
-			/* No more space in command buffer?
-			 * Flush what we queued so far. */
-			process_gpu_commands();
-		}
-
-		memcpy(&cmdbuf[pvr.cmdbuf_offt], list, (len + 1) * 4);
-		pvr.cmdbuf_offt += len + 1;
-
 		pbuffer = (const union PacketBuffer *)list;
+
+		if (likely(draw_now)) {
+			process_gpu_command(pbuffer, cmd, len_polyline);
+		} else {
+			if (unlikely(pvr.cmdbuf_offt + len >= __array_size(cmdbuf))) {
+				/* No more space in command buffer?
+				 * Flush what we queued so far. */
+				process_gpu_commands();
+			}
+
+			memcpy(&cmdbuf[pvr.cmdbuf_offt], list, (len + 1) * 4);
+			pvr.cmdbuf_offt += len + 1;
+		}
 
 		switch (cmd >> 5) {
 		case 0x0:
@@ -3048,6 +3072,7 @@ static void reset_texture_pages(void)
 
 void hw_render_start(void)
 {
+	pvr.in_frame = 1;
 	pvr.new_frame = 1;
 	pvr.has_bg = 0;
 	pvr.zoffset = 3;
@@ -3331,6 +3356,7 @@ void hw_render_stop(void)
 		pvr_render_op_modifier_volumes();
 
 	pvr_scene_finish();
+	pvr.in_frame = 0;
 
 	/* Discard any textures covered by the draw area */
 	pvr_update_caches(pvr.start_x, pvr.start_y,
