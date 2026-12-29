@@ -1639,7 +1639,7 @@ static void poly_draw_now(const struct poly *poly)
 
 	if (likely(poly->blending_mode == BLENDING_MODE_NONE
 		   && pvr.old_blending_is_none
-		   && pvr.old_flags == flags
+		   && !((pvr.old_flags ^ flags) & ~POLY_4VERTEX)
 		   && (!textured || !check_mask)
 		   && tex == pvr.old_tex)) {
 		draw_prim(NULL, coords, voffset, colors, nb, z, 0, flags);
