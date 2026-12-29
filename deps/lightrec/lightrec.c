@@ -1020,6 +1020,7 @@ static struct block * generate_dispatcher(struct lightrec_state *state)
 	struct block *block;
 	jit_state_t *_jit;
 	jit_node_t *to_end, *to_loop, *to_slow_path, *loop, *loop2,
+		   *to_c, *to_check_cop, *write_reg,
 		   *addr, *addr2, *addr3, *addr4, *addr5, *addr6,
 		   *c_wrapper;
 	unsigned int i;
@@ -1204,6 +1205,44 @@ static struct block * generate_dispatcher(struct lightrec_state *state)
 		addr5 = jit_indirect();
 
 		sync_next_pc(_jit);
+
+		if (state->offset_ram == state->offset_bios && state->mirrors_mapped) {
+			/* The opcode can be read directly from the target PC.
+			 * It can only read the register if one of its 'rs' or
+			 * 'rt' fields matches; if none does, write the register
+			 * now, and skip the call to C. */
+			jit_andi(JIT_R1, JIT_V0, 0x1fffffff);
+			jit_ldxi_i(JIT_R1, JIT_R1, state->offset_ram);
+			if (is_big_endian())
+				jit_bswapr_ui(JIT_R1, JIT_R1);
+
+			jit_rshi_u(JIT_R2, JIT_R1, 16);
+			jit_xorr(JIT_R2, JIT_R2, JIT_V1);
+			jit_andi(JIT_R2, JIT_R2, 0x1f);
+			to_c = jit_beqi(JIT_R2, 0);
+
+			jit_rshi_u(JIT_R2, JIT_R1, 21);
+			jit_xorr(JIT_R2, JIT_R2, JIT_V1);
+			jit_andi(JIT_R2, JIT_R2, 0x1f);
+			to_check_cop = jit_beqi(JIT_R2, 0);
+
+			write_reg = jit_label();
+			jit_ldxi_i(JIT_R1, LIGHTREC_REG_STATE,
+				   lightrec_offset(temp_reg));
+			jit_lshi(JIT_V1, JIT_V1, 2);
+			jit_add_state(JIT_V1, JIT_V1);
+			jit_stxi_i(lightrec_offset(regs.gpr), JIT_V1, JIT_R1);
+
+			jit_patch_at(jit_b(), loop2);
+
+			/* The 'rs' field of COP0/COP2 opcodes is not a register */
+			jit_patch(to_check_cop);
+			jit_rshi_u(JIT_R2, JIT_R1, 28);
+			jit_patch_at(jit_beqi(JIT_R2, OP_CP0 >> 2), write_reg);
+
+			jit_patch(to_c);
+		}
+
 		update_cycle_counter_before_c(_jit);
 
 		jit_prepare();
@@ -1987,16 +2026,6 @@ struct lightrec_state * lightrec_init(char *argv0,
 
 	memcpy(&state->ops, ops, sizeof(*ops));
 
-	state->dispatcher = generate_dispatcher(state);
-	if (!state->dispatcher)
-		goto err_free_reaper;
-
-	state->c_wrappers[C_WRAPPER_RW] = lightrec_rw_cb;
-	state->c_wrappers[C_WRAPPER_RW_GENERIC] = lightrec_rw_generic_cb;
-	state->c_wrappers[C_WRAPPER_MFC] = lightrec_mfc_cb;
-	state->c_wrappers[C_WRAPPER_MTC] = lightrec_mtc_cb;
-	state->c_wrappers[C_WRAPPER_CP] = lightrec_cp_cb;
-
 	map = &maps[PSX_MAP_BIOS];
 	state->offset_bios = (uintptr_t)map->address - map->pc;
 
@@ -2013,6 +2042,16 @@ struct lightrec_state * lightrec_init(char *argv0,
 	    maps[PSX_MAP_MIRROR2].address == map->address + 0x400000 &&
 	    maps[PSX_MAP_MIRROR3].address == map->address + 0x600000)
 		state->mirrors_mapped = true;
+
+	state->dispatcher = generate_dispatcher(state);
+	if (!state->dispatcher)
+		goto err_free_reaper;
+
+	state->c_wrappers[C_WRAPPER_RW] = lightrec_rw_cb;
+	state->c_wrappers[C_WRAPPER_RW_GENERIC] = lightrec_rw_generic_cb;
+	state->c_wrappers[C_WRAPPER_MFC] = lightrec_mfc_cb;
+	state->c_wrappers[C_WRAPPER_MTC] = lightrec_mtc_cb;
+	state->c_wrappers[C_WRAPPER_CP] = lightrec_cp_cb;
 
 	if (state->offset_bios == 0 &&
 	    state->offset_scratch == 0 &&
