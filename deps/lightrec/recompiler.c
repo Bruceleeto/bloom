@@ -135,6 +135,7 @@ static void lightrec_compile_list(struct recompiler *rec,
 	       !!(block_rec = lightrec_get_best_elm(&rec->slist))) {
 		block_rec->compiling = true;
 		block = block_rec->block;
+		ret = 0;
 
 		pthread_mutex_unlock(&rec->mutex);
 
@@ -166,6 +167,16 @@ static void lightrec_compile_list(struct recompiler *rec,
 		}
 
 		pthread_mutex_lock(&rec->mutex);
+
+		/* If some opcodes were tagged while the block was being
+		 * compiled, the new code does not use these tags. Leave the
+		 * block in the list so that it is compiled again. */
+		if (!ret && block_has_flag(block, BLOCK_SHOULD_RECOMPILE)
+		    && !block_has_flag(block, BLOCK_IS_DEAD)) {
+			block_rec->compiling = false;
+			pthread_cond_broadcast(&rec->cond2);
+			continue;
+		}
 
 		slist_remove(&rec->slist, &block_rec->slist);
 		lightrec_free(rec->state, MEM_FOR_LIGHTREC,

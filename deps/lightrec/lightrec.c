@@ -1532,16 +1532,21 @@ int lightrec_compile_block(struct lightrec_cstate *cstate,
 	void *old_fn, *new_fn;
 	size_t old_code_size;
 	unsigned int i, j;
-	u8 old_flags;
+	u8 old_flags, should_recompile;
 	u32 offset;
-
-	fully_tagged = lightrec_block_is_fully_tagged(block);
-	if (fully_tagged)
-		block_set_flags(block, BLOCK_FULLY_TAGGED);
 
 	_jit = jit_new_state();
 	if (!_jit)
 		return -ENOMEM;
+
+	/* Clear the flag before reading the opcodes' tags: if one gets tagged
+	 * while we are compiling, the block must be compiled again. */
+	should_recompile = block_clear_flags(block, BLOCK_SHOULD_RECOMPILE)
+		& BLOCK_SHOULD_RECOMPILE;
+
+	fully_tagged = lightrec_block_is_fully_tagged(block);
+	if (fully_tagged)
+		block_set_flags(block, BLOCK_FULLY_TAGGED);
 
 	if (OPT_DETECT_IDLE && !block_has_flag(block, BLOCK_NO_OPCODE_LIST))
 		lightrec_detect_idle(block);
@@ -1629,6 +1634,7 @@ int lightrec_compile_block(struct lightrec_cstate *cstate,
 		if (!ENABLE_THREADED_COMPILER)
 			pr_err("Unable to compile block!\n");
 		block->_jit = oldjit;
+		block_set_flags(block, should_recompile);
 		jit_clear_state();
 		_jit_destroy_state(_jit);
 		return -ENOMEM;
@@ -1640,7 +1646,6 @@ int lightrec_compile_block(struct lightrec_cstate *cstate,
 		lightrec_reaper_pause(state->reaper);
 
 	block->function = new_fn;
-	block_clear_flags(block, BLOCK_SHOULD_RECOMPILE);
 
 	/* Add compiled function to the LUT */
 	lut_write(state, lut_offset(block->pc), block->function);
