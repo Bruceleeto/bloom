@@ -14,14 +14,16 @@
  * a voice reaches a given address.
  *
  * CD audio (XA and CDDA) goes to a ring buffer, played by two more channels.
+ * The reverb is a program for the AICA's DSP.
  *
  * The ARM isn't used, it's left in an endless loop. The 2 MiB of the AICA's RAM
  * are used as follows:
  *   0x00000	the ARM's endless loop
  *   0x10000	CD audio, left then right
+ *   0x20000	reverb
  *   0x40000	samples
  *
- * Not handled: reverb, frequency modulation, volume sweeps, the capture buffers.
+ * Not handled: frequency modulation, volume sweeps, the capture buffers.
  */
 
 #include <arch/timer.h>
@@ -36,12 +38,17 @@
 
 #define H_SPUmvolL	0x0d80
 #define H_SPUmvolR	0x0d82
+#define H_SPUrvolL	0x0d84
+#define H_SPUrvolR	0x0d86
 #define H_SPUon1	0x0d88
 #define H_SPUon2	0x0d8a
 #define H_SPUoff1	0x0d8c
 #define H_SPUoff2	0x0d8e
 #define H_Noise1	0x0d94
 #define H_Noise2	0x0d96
+#define H_RVBon1	0x0d98
+#define H_RVBon2	0x0d9a
+#define H_SPUReverbAddr	0x0da2
 #define H_SPUirqAddr	0x0da4
 #define H_SPUaddr	0x0da6
 #define H_SPUdata	0x0da8
@@ -50,10 +57,13 @@
 #define H_CDLeft	0x0db0
 #define H_CDRight	0x0db2
 #define H_SPUcmvolL	0x0db8
+#define H_Reverb	0x0dc0
 
 #define CTRL_ON		0x8000
 #define CTRL_UNMUTE	0x4000
+#define CTRL_REVERB	0x0080
 #define CTRL_IRQ	0x0040
+#define CTRL_CDREVERB	0x0004
 #define CTRL_CD		0x0001
 #define STAT_IRQ	0x0040
 
@@ -104,6 +114,7 @@
 
 /* AICA RAM */
 #define STREAM_MEM	0x10000
+#define REVERB_MEM	0x20000
 #define SAMPLES_MEM	0x40000
 
 /* Length of the ring buffer for the CD audio, in samples */
@@ -111,6 +122,11 @@
 
 /* AICA registers */
 #define AICA_REGS	0xa0700000
+#define AICA_EFFECT_OUT	(AICA_REGS + 0x2000)
+#define AICA_DSP_RING	(AICA_REGS + 0x2804)
+#define AICA_DSP_COEF	(AICA_REGS + 0x3000)
+#define AICA_DSP_ADDR	(AICA_REGS + 0x3200)
+#define AICA_DSP_PROG	(AICA_REGS + 0x3400)
 #define AICA_MONITOR	(AICA_REGS + 0x280c)
 #define AICA_POSITION	(AICA_REGS + 0x2814)
 #define CHN_CTRL	0x00
@@ -183,6 +199,7 @@ struct pair {
 	uint16_t ctrl;
 	uint16_t pitch;
 	uint16_t level[2];
+	bool reverb;
 };
 
 static struct voice voices[NUM_VOICES];
@@ -199,7 +216,7 @@ static uint32_t end_flags[NUM_BLOCKS / 32], loop_flags[NUM_BLOCKS / 32];
 
 static uint16_t spu_ctrl, spu_stat;
 static uint32_t spu_addr, irq_addr;
-static uint32_t noise_mask;
+static uint32_t noise_mask, reverb_mask;
 static unsigned int master_att[2];
 
 /* Blocks written through the data register, but not decoded yet */
@@ -740,12 +757,20 @@ static unsigned int voice_hw_pitch(const struct voice *v)
 	return clock < 14 ? 0x1000 >> (14 - clock) : 0x1000;
 }
 
+/* Send two channels to the left and right inputs of the reverb, or not */
+static void hw_write_reverb(unsigned int chn, bool enable)
+{
+	hw_write(chn, CHN_DSP, enable ? 0xf0 : 0);
+	hw_write(chn + 1, CHN_DSP, enable ? 0xf1 : 0);
+}
+
 /* Write the volumes and pitch that changed. */
 static void voice_update_hw(struct voice *v)
 {
 	struct pair *pair = v->pair;
 	struct adsr adsr = v->adsr;
 	unsigned int i, level, pitch;
+	bool reverb;
 
 	/* The volume will be used until the next update. An attack can be
 	 * much shorter than that; use where it will be at half-way. */
@@ -767,6 +792,13 @@ static void voice_update_hw(struct voice *v)
 
 		/* Filter off */
 		hw_write(pair->chn + i, CHN_LEVEL, level << 8 | 0x24);
+	}
+
+	reverb = (spu_ctrl & CTRL_REVERB)
+		&& (reverb_mask & (1u << (v - voices)));
+	if (reverb != pair->reverb) {
+		pair->reverb = reverb;
+		hw_write_reverb(pair->chn, reverb);
 	}
 }
 
@@ -862,6 +894,7 @@ static struct {
 	unsigned int target;		/* what it should be after a write */
 	int error;			/* average distance to that, times 16 */
 	unsigned int pitch, level[2];
+	bool reverb;
 	uint8_t vol[2][2];		/* from left/right to left/right */
 	int att[2];
 
@@ -885,6 +918,7 @@ static void stream_update_hw(void)
 {
 	unsigned int i, level, pitch;
 	float speed, ratio;
+	bool reverb;
 
 	if (!stream.playing)
 		return;
@@ -921,6 +955,12 @@ static void stream_update_hw(void)
 			stream.level[i] = level;
 			hw_write(STREAM_CHN + i, CHN_LEVEL, level << 8 | 0x24);
 		}
+	}
+
+	reverb = spu_ctrl & CTRL_CDREVERB;
+	if (reverb != stream.reverb) {
+		stream.reverb = reverb;
+		hw_write_reverb(STREAM_CHN, reverb);
 	}
 }
 
@@ -1154,6 +1194,7 @@ static void stream_init(void)
 	stream.playing = false;
 	stream.pitch = 0xffff;
 	stream.level[0] = stream.level[1] = LEVEL_UNKNOWN;
+	stream.reverb = false;
 	stream.cycles = stream.ns = 0.0f;
 	stream.last_ns = timer_ns_gettime64();
 	stream.last_cycles = 0;
@@ -1168,6 +1209,262 @@ static void stream_init(void)
 		hw_write(i, CHN_DSP, 0);
 		hw_write(i, CHN_PAN, i == STREAM_CHN ? 0xf1f : 0xf0f);
 	}
+}
+
+/* Reverb */
+
+/*
+ * The PSX's reverb, for the AICA's DSP. For each side, the input goes through
+ * two filters with a reflection ("same" and "different" side), whose results
+ * are read back at four places ("comb"), then through two all-pass filters.
+ *
+ * The PSX does this at 22050 Hz, the DSP at 44100 Hz, so the delays are twice
+ * as long. The DSP runs 128 steps per sample, and each one does:
+ *   ACC = X * coefficient + B
+ * with X an input, a word read from the RAM or a temporary, and B the last ACC
+ * or zero. What a step stores is the result of the step before it. The RAM can
+ * only be used from odd steps, and a word read is there three steps later.
+ */
+
+enum {
+	/* Read, in this order for each side. The index is also the one of the
+	 * DSP's input register. */
+	RVB_SAME_PREV, RVB_DIFF_PREV, RVB_SAME_REFLECT, RVB_DIFF_REFLECT,
+	RVB_COMB1, RVB_COMB2, RVB_COMB3, RVB_COMB4,
+	RVB_APF1_READ, RVB_APF2_READ,
+	RVB_READS,
+
+	/* Written, after the reads of the two sides */
+	RVB_WRITES = RVB_READS * 2,
+	RVB_SAME = 0, RVB_DIFF, RVB_APF1, RVB_APF2,
+	RVB_NB_WRITES,
+	RVB_NB_ADDRS = RVB_WRITES + RVB_NB_WRITES * 2,
+};
+
+enum rvb_coef {
+	COEF_ZERO, COEF_ONE, COEF_KEEP, COEF_IN_L, COEF_IN_R, COEF_WALL,
+	COEF_COMB1, COEF_COMB2, COEF_COMB3, COEF_COMB4,
+	COEF_APF1, COEF_APF1_NEG, COEF_APF2, COEF_APF2_NEG,
+	COEF_OUT_L, COEF_OUT_R,
+	COEF_NB,
+};
+
+/* The four 16-bit words of a step */
+#define DSP_TEMP_READ(n)	((uint64_t)(n) << 9)
+#define DSP_TEMP_WRITE(n)	((uint64_t)(0x100 | (n) << 1))
+#define DSP_X_INPUT(n)		((uint64_t)(0x8000 | (n) << 7) << 16)
+#define DSP_Y_COEF		((uint64_t)0x2000 << 16)
+#define DSP_RAM_LATCH(n)	((uint64_t)(0x40 | (n) << 1) << 16)
+#define DSP_RAM_WRITE(n)	((uint64_t)0x4000 << 32 | (uint64_t)(n) << 57)
+#define DSP_RAM_READ(n)		((uint64_t)0x2000 << 32 | (uint64_t)(n) << 57)
+#define DSP_OUTPUT(n)		((uint64_t)(0x1000 | (n) << 8) << 32)
+#define DSP_B_ZERO		((uint64_t)0x2 << 32)
+#define DSP_B_ACC		((uint64_t)0x1 << 32)
+#define DSP_VOICES(n)		(0x20 + (n))
+
+#define DSP_STEPS		128
+#define DSP_RING_WORDS		0x10000
+#define DSP_RING_128K		(3 << 13)
+/* Zero, in the format used in the RAM */
+#define DSP_RAM_ZERO		0x60006000
+
+static uint8_t rvb_coefs[DSP_STEPS];
+static bool reverb_changed;
+
+static void reverb_build(uint64_t *prog)
+{
+	unsigned int i, side, base, wr, n;
+
+	for (i = 0; i < DSP_STEPS; i++) {
+		prog[i] = DSP_Y_COEF | DSP_B_ZERO;
+		rvb_coefs[i] = COEF_ZERO;
+	}
+
+#define STEP(ops, coef) do { \
+		prog[n] = (prog[n] & ~DSP_B_ZERO) | (ops); \
+		rvb_coefs[n++] = (coef); \
+	} while (0)
+
+	for (i = 0; i < RVB_WRITES; i++) {
+		prog[1 + i * 2] |= DSP_RAM_READ(i);
+		prog[3 + i * 2] |= DSP_RAM_LATCH(i);
+	}
+
+	n = 2 + RVB_WRITES * 2;
+
+	/* new = (1 - iir) * previous + iir * (input + wall * reflection) */
+	for (i = 0; i < 4; i++) {
+		side = i & 1;
+		base = side * RVB_READS + i / 2;
+		wr = RVB_WRITES + side * RVB_NB_WRITES + i / 2;
+
+		STEP(DSP_X_INPUT(base + RVB_SAME_PREV) | DSP_B_ZERO, COEF_KEEP);
+		STEP(DSP_X_INPUT(DSP_VOICES(side)) | DSP_B_ACC, COEF_IN_L + side);
+		STEP(DSP_X_INPUT(base + RVB_SAME_REFLECT) | DSP_B_ACC, COEF_WALL);
+		STEP(DSP_RAM_WRITE(wr) | DSP_B_ZERO, COEF_ZERO);
+	}
+
+	for (side = 0; side < 2; side++) {
+		base = side * RVB_READS;
+		wr = RVB_WRITES + side * RVB_NB_WRITES;
+
+		for (i = 0; i < 4; i++)
+			STEP(DSP_X_INPUT(base + RVB_COMB1 + i)
+			     | (i ? DSP_B_ACC : DSP_B_ZERO), COEF_COMB1 + i);
+
+		/* write = in - apf * read; out = write * apf + read */
+		STEP(DSP_X_INPUT(base + RVB_APF1_READ) | DSP_B_ACC, COEF_APF1_NEG);
+		STEP(DSP_RAM_WRITE(wr + RVB_APF1) | DSP_TEMP_WRITE(0)
+		     | DSP_X_INPUT(base + RVB_APF1_READ) | DSP_B_ZERO, COEF_ONE);
+		STEP(DSP_B_ACC, COEF_ZERO);
+		STEP(DSP_TEMP_READ(0) | DSP_B_ACC, COEF_APF1);
+
+		STEP(DSP_X_INPUT(base + RVB_APF2_READ) | DSP_B_ACC, COEF_APF2_NEG);
+		STEP(DSP_RAM_WRITE(wr + RVB_APF2) | DSP_TEMP_WRITE(1)
+		     | DSP_X_INPUT(base + RVB_APF2_READ) | DSP_B_ZERO, COEF_ONE);
+		STEP(DSP_B_ACC, COEF_ZERO);
+		STEP(DSP_TEMP_READ(1) | DSP_B_ACC, COEF_APF2);
+
+		STEP(DSP_TEMP_WRITE(2) | DSP_B_ZERO, COEF_ZERO);
+		STEP(DSP_B_ZERO, COEF_ZERO);
+		STEP(DSP_TEMP_READ(2) | DSP_B_ZERO, COEF_OUT_L + side);
+		STEP(DSP_OUTPUT(side) | DSP_B_ZERO, COEF_ZERO);
+	}
+#undef STEP
+}
+
+static float reverb_reg(unsigned int reg)
+{
+	return (float)(int16_t)spu_regs[(reg - 0xc00) / 2] * (1.0f / 32768.0f);
+}
+
+/* Write the volumes and delays. Called with the G2 bus locked. */
+static void reverb_update(void)
+{
+	/* Registers with the addresses, for the left side. The ones for the
+	 * right side follow them. */
+	static const uint8_t regs[RVB_READS] = {
+		0x14, 0x24, 0x20, 0x30, 0x18, 0x1c, 0x28, 0x2c, 0x34, 0x38,
+	};
+	static const uint8_t write_regs[RVB_NB_WRITES] = {
+		0x14, 0x24, 0x34, 0x38,
+	};
+	const uint16_t *rvb = &spu_regs[(H_Reverb - 0xc00) / 2];
+	uint32_t start = spu_regs[(H_SPUReverbAddr - 0xc00) / 2];
+	int offsets[RVB_NB_ADDRS], space, max = 0, val;
+	float coefs[COEF_NB] = { 0 }, iir, scale = 2.0f;
+	unsigned int i, side;
+
+	reverb_changed = false;
+
+	/* In 16-bit words */
+	space = 0x40000 - start * 4;
+
+	for (i = 0; i < RVB_NB_ADDRS; i++) {
+		if (i < RVB_WRITES) {
+			side = i / RVB_READS;
+			val = rvb[regs[i % RVB_READS] / 2 + side];
+
+			if (i % RVB_READS == RVB_APF1_READ)
+				val -= rvb[0];
+			else if (i % RVB_READS == RVB_APF2_READ)
+				val -= rvb[1];
+		} else {
+			side = (i - RVB_WRITES) / RVB_NB_WRITES;
+			val = rvb[write_regs[(i - RVB_WRITES) % RVB_NB_WRITES] / 2
+				  + side];
+		}
+
+		val = val * 4 % space;
+		if (val < 0)
+			val += space;
+		if (val > max)
+			max = val;
+		offsets[i] = val;
+	}
+
+	/* The longest reverb doesn't fit in the DSP's 64K words. Shorten its
+	 * delays then. */
+	if (max * 2 >= DSP_RING_WORDS)
+		scale = (float)(DSP_RING_WORDS - 1) / (float)max;
+
+	for (i = 0; i < RVB_NB_ADDRS; i++) {
+		/* The DSP goes through its RAM backwards */
+		val = -(int)((float)offsets[i] * scale);
+
+		/* These are what was written for the last sample */
+		if (i < RVB_WRITES && i % RVB_READS <= RVB_DIFF_PREV)
+			val++;
+
+		aica_write(AICA_DSP_ADDR + i * 4, val & (DSP_RING_WORDS - 1));
+	}
+
+	/* 0 or 1 at the end, when the reverb isn't set up */
+	if (start > 0x200 && start != 0xffff) {
+		/* The same filter, at the DSP's sample rate */
+		iir = reverb_reg(H_Reverb + 0x04);
+		if (iir > 0.0f)
+			iir = 1.0f - powf(1.0f - iir, 1.0f / scale);
+
+		coefs[COEF_ONE] = 1.0f;
+		coefs[COEF_KEEP] = 1.0f - iir;
+		coefs[COEF_IN_L] = iir * reverb_reg(H_Reverb + 0x3c);
+		coefs[COEF_IN_R] = iir * reverb_reg(H_Reverb + 0x3e);
+		coefs[COEF_WALL] = iir * reverb_reg(H_Reverb + 0x0e);
+		for (i = 0; i < 4; i++)
+			coefs[COEF_COMB1 + i] = reverb_reg(H_Reverb + 0x06 + i * 2);
+		coefs[COEF_APF1] = reverb_reg(H_Reverb + 0x10);
+		coefs[COEF_APF1_NEG] = -coefs[COEF_APF1];
+		coefs[COEF_APF2] = reverb_reg(H_Reverb + 0x12);
+		coefs[COEF_APF2_NEG] = -coefs[COEF_APF2];
+		coefs[COEF_OUT_L] = reverb_reg(H_SPUrvolL);
+		coefs[COEF_OUT_R] = reverb_reg(H_SPUrvolR);
+	}
+
+	for (i = 0; i < DSP_STEPS; i++) {
+		if (rvb_coefs[i] == COEF_ZERO)
+			continue;
+
+		/* 13 bits, in the high ones of the register */
+		val = (int)(coefs[rvb_coefs[i]] * 4096.0f);
+		if (val > 4095)
+			val = 4095;
+		else if (val < -4096)
+			val = -4096;
+		aica_write(AICA_DSP_COEF + i * 4, (val * 8) & 0xffff);
+	}
+}
+
+static void reverb_init(void)
+{
+	uint64_t prog[DSP_STEPS];
+	unsigned int i, j;
+	g2_ctx_t ctx;
+
+	reverb_build(prog);
+
+	/* No output while it's being changed */
+	ctx = g2_lock();
+	for (i = 0; i < 16; i++)
+		aica_write(AICA_EFFECT_OUT + i * 4, 0);
+	for (i = 0; i < DSP_STEPS * 4; i++)
+		aica_write(AICA_DSP_PROG + i * 4, 0);
+	aica_write(AICA_DSP_RING, DSP_RING_128K | REVERB_MEM / 2048);
+	g2_unlock(ctx);
+
+	spu_memset_sq(REVERB_MEM, DSP_RAM_ZERO, DSP_RING_WORDS * 2);
+
+	ctx = g2_lock();
+	for (i = 0; i < DSP_STEPS; i++) {
+		aica_write(AICA_DSP_COEF + i * 4, 0);
+		for (j = 0; j < 4; j++)
+			aica_write(AICA_DSP_PROG + (i * 4 + j) * 4,
+				   (prog[i] >> (j * 16)) & 0xffff);
+	}
+	reverb_update();
+	aica_write(AICA_EFFECT_OUT, 0xf1f);
+	aica_write(AICA_EFFECT_OUT + 4, 0xf0f);
+	g2_unlock(ctx);
 }
 
 /* Voices */
@@ -1374,6 +1671,8 @@ static void update(uint32_t cycles)
 	if (free_ready != free_count)
 		hw_key_execute();
 	stream_update_hw();
+	if (reverb_changed)
+		reverb_update();
 	g2_unlock(ctx);
 }
 
@@ -1721,6 +2020,14 @@ void SPUwriteRegister(unsigned long reg, unsigned short val,
 	case H_Noise2:
 		write_noise((noise_mask & 0xffff) | (val & 0xff) << 16, cycles);
 		break;
+	case H_RVBon1:
+		reverb_mask = (reverb_mask & ~0xffff) | val;
+		schedule(cycles, UPDATE_SAMPLES / 2);
+		break;
+	case H_RVBon2:
+		reverb_mask = (reverb_mask & 0xffff) | (val & 0xff) << 16;
+		schedule(cycles, UPDATE_SAMPLES / 2);
+		break;
 	case H_SPUirqAddr:
 		irq_addr = (uint32_t)val << 3;
 		if (irq_enabled())
@@ -1741,6 +2048,15 @@ void SPUwriteRegister(unsigned long reg, unsigned short val,
 		if (cdda_cb)
 			cdda_cb((reg - H_CDLeft) / 2, val);
 		schedule(cycles, UPDATE_SAMPLES / 2);
+		break;
+	case H_SPUrvolL:
+	case H_SPUrvolR:
+	case H_SPUReverbAddr:
+	case H_Reverb ... H_Reverb + 0x3e:
+		if (old != val) {
+			reverb_changed = true;
+			schedule(cycles, UPDATE_SAMPLES / 2);
+		}
 		break;
 	default:
 		break;
@@ -1839,6 +2155,7 @@ static void init_channels(void)
 		pair_write(pair, CHN_ENV2, 0x1f);
 		pair_write(pair, CHN_LFO, 0);
 		pair_write(pair, CHN_DSP, 0);
+		pair->reverb = false;
 
 		/* Full volume, one on each side */
 		hw_write(pair->chn, CHN_PAN, 0xf1f);
@@ -1866,7 +2183,7 @@ long SPUinit(void)
 	memset(loop_flags, 0, sizeof(loop_flags));
 	spu_ctrl = spu_stat = 0;
 	spu_addr = irq_addr = 0;
-	noise_mask = 0;
+	noise_mask = reverb_mask = 0;
 	dirty_first = dirty_end = 0;
 	hist_block = 0;
 	dma_active = event_pending = false;
@@ -1886,12 +2203,21 @@ long SPUinit(void)
 
 	init_noise();
 	init_channels();
+	reverb_init();
 
 	return 0;
 }
 
 long SPUshutdown(void)
 {
+	g2_ctx_t ctx;
+
+	/* The reverb would go on without the channels */
+	ctx = g2_lock();
+	aica_write(AICA_EFFECT_OUT, 0);
+	aica_write(AICA_EFFECT_OUT + 4, 0);
+	g2_unlock(ctx);
+
 	spu_disable();
 	spu_enable();
 
